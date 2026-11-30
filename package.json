@@ -7,13 +7,14 @@
     "doc": "docs"
   },
   "scripts": {
-    "lint:shell": "bash -n scripts/*.sh agents/lib/*.sh",
+    "lint:shell": "bash -n scripts/*.sh agents/lib/*.sh mainline-lane/*.sh",
     "test:registry": "node scripts/validate-registry.mjs",
     "test:agent-learning:esm": "npm --prefix packages/agent-learning run build && node scripts/validate-agent-learning-esm.mjs",
     "test:cc": "npx tsx --test scripts/cc/commands/__tests__/*.test.ts scripts/cc/lib/__tests__/*.test.ts",
     "build:cc": "node scripts/cc/build-bundle.mjs",
-    "test": "npm run lint:shell && npm run test:registry && npm run test:agent-learning:esm && npm run test:cc && npm run test:model-routing",
-    "test:model-routing": "node --test scripts/model-routing/*.test.mjs"
+    "test": "npm run lint:shell && npm run test:registry && npm run test:agent-learning:esm && npm run test:cc && npm run test:model-routing && npm run test:mainline-lane",
+    "test:model-routing": "node --test scripts/model-routing/*.test.mjs",
+    "test:mainline-lane": "node --test mainline-lane/*.test.mjs"
   },
   "repository": {
     "type": "git",
