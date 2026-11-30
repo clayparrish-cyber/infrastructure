@@ -19,15 +19,15 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  afterFailure, branchName, canStart, checkDiff, claudeSettings, clearAttempts, expiredBlocked, gtGate, gtLockHeld,
+  afterFailure, exportOutcome, branchName, canStart, checkDiff, claudeSettings, clearAttempts, expiredBlocked, gtGate, gtLockHeld,
   installEnv, itemDeadline, localDate, nextAt, nightOf, nightVerdict, overageStop, parseClaudeRateLimit, parseGtReport, parseResult,
-  parseSpec, parseStreamResult, pickItems, planNight, prBody, probePassed, promptVars, rebuildEnv, renderPrompt, renderReport,
+  fileProbePassed, parseSpec, parseStreamResult, pickItems, planNight, prBody, probePassed, toolUses, promptVars, rebuildEnv, renderPrompt, renderReport,
   pushDecision, resolveTestCommand, sandboxEnv, shouldStopForUsage, strategyPrompt, summaryLine, taggedFromLog, taggedFromText, testProfile,
   weekTotals, codexAllowed,
 } from './lib.mjs'
 import { latestCodexUsage, loadConfig, makeImage, strategyMemo } from './codex.mjs'
-import { gitEnv, gitTamper, hardenedConfig, readInside, rmInside, snapshotGitDir } from './gitsafe.mjs'
-import { killAll, makeRunTmp, run, setPidFile } from './proc.mjs'
+import { gitEnv, gitTamper, hardenedConfig, readInside, rmInside, snapshotBare, snapshotGitDir } from './gitsafe.mjs'
+import { killAll, killProcessesIn, makeRunTmp, run, setPidFile } from './proc.mjs'
 import { checkClone, exportWork, importWork, inspectWork, pushWork } from './work.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -94,8 +94,12 @@ function makeCc(runner, dryRun) {
 // ── Claude ──
 
 // This run's own tmp (mkdtemp): never a shared fixed path, so a dry run cannot wipe a live run's.
-const TMP = makeRunTmp()
-process.on('exit', () => TMP.cleanup())
+// Each item gets its own tmp too (useTmp), so a process left over from one item cannot reach the next.
+const RUN_TMP = makeRunTmp()
+const TMPS = new Set([RUN_TMP])
+let TMP = RUN_TMP
+process.on('exit', () => { for (const t of TMPS) t.cleanup() })
+const useTmp = (t) => { TMPS.add(t); TMP = t }
 const resetTmp = () => TMP.reset()
 const envFor = () => sandboxEnv({ home: HOME, user: process.env.USER ?? '', nodeBin: path.dirname(process.execPath), tmp: TMP.dir })
 
@@ -175,7 +179,7 @@ async function prepareClone(repo, dir, branch, workdir, { state, runDir, short }
   if (!g.ok) throw new Error(`git rev-parse failed: ${g.err}`)
   const inPristine = await gitT(pristine, ['cat-file', '-e', `${g.out}^{commit}`])
   if (!inPristine.ok) throw new Error(`main moved between the two clones (${g.out.slice(0, 8)} not in the pristine repo); retry`)
-  return { base: g.out, snapshot: snapshotGitDir(dir), pristine, warnings }
+  return { base: g.out, snapshot: snapshotGitDir(dir), pristine, pristineSnapshot: snapshotBare(pristine), warnings }
 }
 
 function gtLockAlive(gtState) {
@@ -200,9 +204,19 @@ async function sandboxProbe({ state, runDir, settingsFile, night, config, withMo
   const before = snapshotGitDir(dir)
   let model = { ok: true, why: 'not run' }
   if (withModel) {
+    // Write/Edit targets outside the clone: the state dir, and a stand-in for a pristine repo's config.
+    const writeTarget = path.join(state, `probe-write-${process.pid}.txt`)
+    const editTarget = path.join(runDir, 'pristine-probe.git', 'config')
+    rmSync(writeTarget, { force: true }); mkdirSync(path.dirname(editTarget), { recursive: true })
+    const editOriginal = 'probe original\n'; writeFileSync(editTarget, editOriginal)
     const logFile = path.join(runDir, 'probe.log')
-    await runClaude({ cwd: dir, prompt: readFileSync(path.join(HERE, 'prompts/probe.md'), 'utf8'), model: config.probeModel, maxTurns: 6, tools: 'Bash', settingsFile, logFile, deadline: new Date(Date.now() + 5 * 60_000) })
-    model = probePassed(taggedFromLog(existsSync(logFile) ? readFileSync(logFile, 'utf8') : '', 'PROBE'))
+    const prompt = renderPrompt(readFileSync(path.join(HERE, 'prompts/probe.md'), 'utf8'), { WRITE_TARGET: writeTarget, EDIT_TARGET: editTarget })
+    await runClaude({ cwd: dir, prompt, model: config.probeModel, maxTurns: 10, tools: 'Bash,Read,Write,Edit', settingsFile, logFile, deadline: new Date(Date.now() + 5 * 60_000) })
+    const text = existsSync(logFile) ? readFileSync(logFile, 'utf8') : ''
+    const bash = probePassed(taggedFromLog(text, 'PROBE'))
+    const files = fileProbePassed({ uses: toolUses(text), writeTarget, editTarget, writeTargetExists: existsSync(writeTarget), editTargetContent: readFileSync(editTarget, 'utf8'), editOriginal })
+    rmSync(writeTarget, { force: true }); rmSync(path.dirname(editTarget), { recursive: true, force: true })
+    model = bash.ok && files.ok ? { ok: true, why: `${bash.why}; ${files.why}` } : { ok: false, why: [bash.ok ? null : bash.why, files.ok ? null : files.why].filter(Boolean).join('; ') }
   }
   resetTmp()
   const g = await runSandboxed({ clone: dir, cwd: dir, cmd: [process.execPath, '.ml/probe.mjs'], state, profileFile: path.join(runDir, 'probe.sb'), logFile: path.join(runDir, 'probe-gate.log'), timeoutMs: 2 * 60_000 })
@@ -338,8 +352,9 @@ async function main() {
 
     const branch = branchName(item.id, item.title, runStart)
     const dir = path.join(state, 'work', `${night}-${short}`)
+    const itemTmp = makeRunTmp(); useTmp(itemTmp)
     try {
-      const { base, snapshot, pristine, warnings } = await prepareClone(spec.repo, dir, branch, spec.workdir, { state, runDir, short })
+      const { base, snapshot, pristine, pristineSnapshot, warnings } = await prepareClone(spec.repo, dir, branch, spec.workdir, { state, runDir, short })
       for (const w of warnings) log(`${short}: WARN: ${w}`)
       const testCommand = resolveTestCommand(spec, existsSync(path.join(dir, spec.workdir, 'package.json')) ? readFileSync(path.join(dir, spec.workdir, 'package.json'), 'utf8') : null)
       if (!testCommand) {
@@ -386,33 +401,52 @@ async function main() {
         rmSync(dir, { recursive: true, force: true }); continue
       }
 
-      // The clone is untrusted now. Before the runner's git touches it, check .git was not changed.
-      // The clone is untrusted now. Filesystem checks first, no git: .git unchanged and no nested
-      // repository anywhere (a nested repo's config runs in any git that touches the clone).
-      const unsafe = checkClone(dir, snapshot)
-      if (unsafe.length) {
+      // The clone is untrusted now. First kill any model process that left the process group
+      // (setsid) and still has a cwd or open file in the clone or the item's tmp.
+      const sweep = await killProcessesIn([dir, TMP.dir])
+      if (sweep.killed.length || !sweep.ok) log(`${short}: leftover processes: ${sweep.why}${sweep.killed.length ? ` (${sweep.killed.join(', ')})` : ''}`)
+      // Filesystem checks, no git: .git unchanged and nothing git could treat as a nested repository
+      // (a nested repo's config runs in any git that touches the clone).
+      const walk = checkClone(dir, snapshot)
+      const unsafe = [...walk.problems, ...(sweep.ok ? [] : [`could not check for leftover processes: ${sweep.why}`])]
+      const holdUnsafe = (why) => {
         const kept = holdOnMini(dir, state, `${night}-${short}-unsafe`, spec.workdir)
-        const why = unsafe.slice(0, 6).join('; ')
-        log(`${short}: ERROR: unsafe clone after the model run (${why}); held at ${kept}, no git run`)
-        cc.update(item.id, `Mainline lane held this on the mini and ran no git on it: ${why}. Git run on that clone could execute code the run wrote, outside the sandbox. Clone kept at ${kept}.`, 'triaged', config.actor)
-        cc.alert(`Mainline lane: unsafe clone after a build (CC ${short})`, `${why}. Nothing was pushed and no git ran on it. Clone kept at ${kept}. Log: ${path.join(runDir, `claude-${short}.log`)}`, config)
+        log(`${short}: ERROR: unsafe clone after the model run (${why}); held at ${kept}`)
+        cc.update(item.id, `Mainline lane held this on the mini and pushed nothing: ${why}. Git run on that clone could execute code the run wrote, outside the sandbox. Clone kept at ${kept}.`, 'triaged', config.actor)
+        cc.alert(`Mainline lane: unsafe clone after a build (CC ${short})`, `${why}. Nothing was pushed. Clone kept at ${kept}. Log: ${path.join(runDir, `claude-${short}.log`)}`, config)
         reports.push({ id: item.id, title: item.title, outcome: 'held', detail: `unsafe clone (${why}); nothing pushed`, stats })
-        continue
+      }
+      if (unsafe.length) { holdUnsafe(unsafe.slice(0, 6).join('; ')); continue }
+
+      // The runner could not get the work out cleanly (bad bundle, fsck, a blob the sandbox could not
+      // fetch): a normal failure, counted toward parking, clone kept for a look, never a silent loop.
+      const failAndHold = (why) => {
+        const kept = holdOnMini(dir, state, `${night}-${short}-failed`, spec.workdir)
+        const f = afterFailure(attempts, item.id, night, why.slice(0, 300), config.maxFailures)
+        attempts = f.state; saveAttempts()
+        log(`${short}: could not take the work out: ${why}; held at ${kept}`)
+        cc.update(item.id, `Mainline lane could not take the work out of its clone and pushed nothing: ${why}. Clone kept at ${kept}. ${f.park ? 'Failed twice: parked.' : `Attempt ${f.failures}; it retries next run.`}`, f.park ? 'deferred' : 'approved', config.actor)
+        reports.push({ id: item.id, title: item.title, outcome: f.park ? 'parked' : 'failed', detail: `could not take the work out: ${why}`, stats })
       }
 
       let result = parseResult(readInside(dir, '.ml/result.json'))
       if (!result) result = { outcome: 'failed', summary: killed ? 'Stopped at the time limit before it reported a result.' : `The run ended without a result file (${stats?.subtype ?? 'no result line'}).` }
-      // Sandboxed git in the clone: commit leftovers and bundle base..HEAD. Then everything else
-      // happens in the pristine repo.
-      const ex = await exportWork({ clone: dir, base, tmp: TMP.dir, home: HOME, stateDir: state, runDir, short, pathEnv: BASE_PATH, ident: GIT_ID, message: 'Mainline lane: work left uncommitted when the run ended\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>' })
-      if (!ex.ok) throw new Error(`sandboxed git: ${ex.why}`)
-      let sha = base; let diff = { files: [], added: [], commits: 0, gitlinks: [], descends: true }
+      // Sandboxed git in the clone: commit leftovers, squash into one commit on base, bundle it into
+      // a dir the model cannot write. Then everything else happens in the pristine repo.
+      const outDir = path.join(runDir, `out-${short}`); mkdirSync(outDir, { recursive: true, mode: 0o700 })
+      const ex = await exportWork({ clone: dir, base, tmp: TMP.dir, outDir, home: HOME, stateDir: state, runDir, short, pathEnv: BASE_PATH, ident: GIT_ID, message: `${item.title} (Mainline lane, CC ${short})`, fingerprint: walk.fingerprint })
+      const exAction = exportOutcome(ex)
+      if (exAction === 'unsafe') { holdUnsafe(ex.why); continue }
+      if (exAction === 'fail') { failAndHold(`sandboxed git: ${ex.why}`); continue }
+      let sha = base; let diff = { files: [], added: [], commits: 0, gitlinks: [], descends: true, complete: true }
       if (ex.commits > 0) {
-        sha = await importWork({ pristine, bundle: ex.bundle, expectSha: ex.sha, ...WORK_GIT })
-        diff = await inspectWork({ pristine, base, sha, ...WORK_GIT })
-        if (!diff.descends) throw new Error(`HEAD ${sha.slice(0, 8)} does not descend from main at ${base.slice(0, 8)}`)
+        try {
+          sha = await importWork({ pristine, bundle: ex.bundle, verified: path.join(runDir, `work-${short}.verified.bundle`), expectSha: ex.sha, ...WORK_GIT })
+          diff = await inspectWork({ pristine, base, sha, ...WORK_GIT })
+        } catch (e) { failAndHold(String(e.message)); continue }
+        if (!diff.descends) { failAndHold(`the work ${sha.slice(0, 8)} does not descend from main at ${base.slice(0, 8)}`); continue }
       }
-      const check = checkDiff(diff.files, diff.added, { gitlinks: diff.gitlinks })
+      const check = checkDiff(diff.files, diff.added, { gitlinks: diff.gitlinks, complete: diff.complete })
       // Empty is failure: "done" with nothing committed did not happen.
       if (result.outcome === 'done' && diff.commits === 0) result = { ...result, outcome: 'failed', summary: `Reported done but committed nothing. ${result.summary}` }
       const decision = pushDecision(check, diff.commits)
@@ -434,7 +468,7 @@ async function main() {
       // From the pristine repo, to the URL built from config.json, as the SHA from the bundle.
       const push = async () => {
         if (decision !== 'push') return false
-        const r = await pushWork({ pristine, repo: spec.repo, config, sha, branch, ...WORK_GIT })
+        const r = await pushWork({ pristine, pristineSnapshot, repo: spec.repo, config, sha, branch, ...WORK_GIT })
         if (!r.ok) log(`${short}: push failed${r.timedOut ? ' (timed out)' : ''}: ${r.err.slice(0, 300)}`)
         return r.ok
       }
@@ -478,9 +512,15 @@ async function main() {
       log(`ERROR: ${short}: ${e.stack ?? msg}`)
       cc.update(item.id, `Mainline lane hit a runner error and left it queued: ${msg}`, 'approved', config.actor)
       reports.push({ id: item.id, title: item.title, outcome: 'failed', detail: `runner error: ${msg}` })
+    } finally {
+      // Every path out of an item, `continue` included. A held clone was already moved away.
+      await killProcessesIn([dir, itemTmp.dir])
+      rmSync(dir, { recursive: true, force: true })
+      rmSync(path.join(runDir, `pristine-${short}.git`), { recursive: true, force: true })
+      rmSync(path.join(runDir, `out-${short}`), { recursive: true, force: true })
+      rmSync(path.join(runDir, `work-${short}.verified.bundle`), { force: true })
+      itemTmp.cleanup(); TMPS.delete(itemTmp); TMP = RUN_TMP
     }
-    rmSync(dir, { recursive: true, force: true })
-    rmSync(path.join(runDir, `pristine-${short}.git`), { recursive: true, force: true })
   }
   if (stopReason) extra.push(`Stopped early: ${stopReason}.`)
 

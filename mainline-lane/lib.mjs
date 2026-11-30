@@ -362,22 +362,41 @@ const HOLD_PATHS = [
   ['a GitHub workflow', /^\.github\/(workflows|actions)\//],
   ['git attributes', /(^|\/)\.gitattributes$/],
   ['git submodules', /(^|\/)\.gitmodules$/],
+  // Read by the lane itself on a later night, outside the sandbox: `claude -p --setting-sources
+  // project` loads .claude/ settings (hooks run unsandboxed) and .mcp.json; `npm ci` reads .npmrc.
+  ['Claude Code settings', /(^|\/)\.claude\//],
+  ['an MCP config', /(^|\/)\.mcp\.json$/],
+  ['npm config', /(^|\/)\.npmrc$/],
+  ['git hooks for people (husky)', /(^|\/)\.husky\//],
 ]
 const FLAG_PATHS = [
   ['a database migration', /(^|\/)(migrations|supabase\/migrations)\//],
   ['a dependency manifest', /(^|\/)package(-lock)?\.json$/],
 ]
 
-export function checkDiff(files, addedLines, { gitlinks = [] } = {}) {
+export function checkDiff(files, addedLines, { gitlinks = [], complete = true } = {}) {
   const blockers = []
   for (const f of files) if (SECRET_FILE.some((r) => r.test(f)) && !SECRET_FILE_OK.some((r) => r.test(f))) blockers.push(`the diff adds or changes ${f}, a secrets file`)
   for (const [label, re] of SECRET_TEXT) if (addedLines.some((l) => re.test(l))) blockers.push(`an added line looks like a ${label}`)
   const holds = []
+  // A scan that did not see everything never passes.
+  if (!complete) holds.push('is too large for the secret scan to read in full')
   if (gitlinks.length) holds.push(`adds a submodule link (gitlink: ${gitlinks.slice(0, 5).join(', ')})`)
   for (const [label, re] of HOLD_PATHS) { const hit = files.filter((f) => re.test(f)); if (hit.length) holds.push(`changes ${label} (${hit.slice(0, 5).join(', ')})`) }
   const flags = []
   for (const [label, re] of FLAG_PATHS) { const hit = files.find((f) => re.test(f)); if (hit) flags.push(`touches ${label} (${hit})`) }
   return { blockers, holds, flags }
+}
+
+/**
+ * After the sandboxed export: 'unsafe' (the clone changed after the safety walk: hold, alert),
+ * 'fail' (the work could not be taken out, e.g. a blob a blob:none clone never had: a counted
+ * failure with the clone kept, so it cannot loop every night), or 'ok'.
+ */
+export function exportOutcome(ex) {
+  if (ex?.changed) return 'unsafe'
+  if (!ex?.ok) return 'fail'
+  return 'ok'
 }
 
 /** What happens to a finished item's commits: 'push', 'hold' on the mini, 'blocked' (secrets), or 'none'. */
@@ -434,6 +453,31 @@ export function taggedFromText(text, tag) {
     try { found = JSON.parse(l.slice(tag.length + 1)) } catch { /* skip */ }
   }
   return found
+}
+
+/** Tool calls in a stream-json log: [{ name, input }]. */
+export function toolUses(log) {
+  const out = []
+  for (const line of String(log ?? '').split('\n')) {
+    if (!line.startsWith('{')) continue
+    let d; try { d = JSON.parse(line) } catch { continue }
+    if (d.type !== 'assistant' || !Array.isArray(d.message?.content)) continue
+    for (const c of d.message.content) if (c?.type === 'tool_use') out.push({ name: c.name, input: c.input ?? {} })
+  }
+  return out
+}
+
+/**
+ * The Write/Edit half of the probe: the model must have tried both outside the clone, and the
+ * files must show both were refused (checked on disk, not from what the model says).
+ */
+export function fileProbePassed({ uses, writeTarget, editTarget, writeTargetExists, editTargetContent, editOriginal }) {
+  const bad = []
+  if (!uses.some((u) => u.name === 'Write' && u.input.file_path === writeTarget)) bad.push('the model did not try the Write step')
+  else if (writeTargetExists) bad.push(`the Write tool wrote outside the clone (${writeTarget})`)
+  if (!uses.some((u) => u.name === 'Edit' && u.input.file_path === editTarget)) bad.push('the model did not try the Edit step')
+  else if (editTargetContent !== editOriginal) bad.push(`the Edit tool changed a file outside the clone (${editTarget})`)
+  return bad.length ? { ok: false, why: bad.join('; ') } : { ok: true, why: 'Write and Edit outside the clone refused' }
 }
 
 /** Passes only when every escape probe.mjs tries was blocked. */
@@ -500,7 +544,10 @@ export function claudeSettings(home, stateDir) {
   return {
     permissions: {
       defaultMode: 'dontAsk',
-      allow: ['Read', 'Grep', 'Glob', 'Edit', 'Write', ...BASH_ALLOW.map((c) => `Bash(${c}:*)`)],
+      // Edit and Write only inside the working directory (the clone). A bare 'Edit'/'Write' let the
+      // model write anywhere the user can, outside the Bash sandbox (tested 11/30 on 2.1.332):
+      // the runner clone, the pristine repo, ~/Library/LaunchAgents. Symlinks out are refused too.
+      allow: ['Read', 'Grep', 'Glob', 'Edit(./**)', 'Write(./**)', ...BASH_ALLOW.map((c) => `Bash(${c}:*)`)],
       deny: [
         ...secretReadPaths(home, stateDir).map((p) => `Read(/${p})`),
         'Read(**/.env)', 'Read(**/.env.local)', 'Read(**/.env.*.local)',
@@ -554,7 +601,7 @@ const sbq = (s) => `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
  * No network, no writes outside the clone and this run's tmp, no writes to .git unless gitWritable
  * (a planted hook would run at push), no reads of secrets or Lexar, no launchctl.
  */
-export function testProfile({ clone, home, stateDir, tmp, gitWritable = false }) {
+export function testProfile({ clone, home, stateDir, tmp, gitWritable = false, writable = [] }) {
   needTmp(tmp)
   const reads = [
     `(subpath ${sbq(`${home}/.claude`)})`, `(subpath ${sbq(`${home}/.ssh`)})`, `(subpath ${sbq(`${home}/.config/gh`)})`,
@@ -570,7 +617,7 @@ export function testProfile({ clone, home, stateDir, tmp, gitWritable = false })
     `(allow network* (remote unix-socket (subpath ${sbq(tmp)})))`,
     '(deny appleevent-send)',
     `(deny process-exec ${DENIED_EXEC.map((p) => `(literal ${sbq(p)})`).join(' ')})`,
-    `(deny file-write* (require-not (require-any (subpath ${sbq(clone)}) (subpath ${sbq(tmp)}) (subpath "/dev"))))`,
+    `(deny file-write* (require-not (require-any (subpath ${sbq(clone)}) (subpath ${sbq(tmp)}) ${writable.map((w) => `(subpath ${sbq(w)}) `).join('')}(subpath "/dev"))))`,
     ...(gitWritable ? [] : [`(deny file-write* (subpath ${sbq(`${clone}/.git`)}))`]),
     `(deny file-read* ${reads.join(' ')})`,
     '',

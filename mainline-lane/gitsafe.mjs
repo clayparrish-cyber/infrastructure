@@ -24,7 +24,7 @@
  * submodule recursion, no replace refs, https only, clean environment.
  */
 import { createHash } from 'node:crypto'
-import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, unlinkSync } from 'node:fs'
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, statSync, unlinkSync } from 'node:fs'
 import path from 'node:path'
 
 /** Files and dirs under .git that change how git reads the repo. A fresh clone has none. */
@@ -44,6 +44,7 @@ export function hardenedConfig({ ghBinary, userName, userEmail } = {}) {
     'commit.gpgSign=false', 'protocol.allow=never', 'protocol.https.allow=always', 'credential.helper=',
     'push.recurseSubmodules=no', 'submodule.recurse=false', 'fetch.recurseSubmodules=false',
     'diff.ignoreSubmodules=all', 'status.submoduleSummary=false', 'fetch.fsckObjects=true',
+    'core.alternateRefsCommand=', 'core.alternateRefsPrefixes=',
   ]
   if (ghBinary) c.push(`credential.https://github.com.helper=!${ghBinary} auth git-credential`)
   if (userName) c.push(`user.name=${userName}`)
@@ -132,38 +133,89 @@ export function gitTamper(before, after) {
   return problems
 }
 
+// Code points HFS+ drops when it compares names (git utf8.c next_hfs_char, checked 11/30).
+const HFS_IGNORABLE = /[‌-‏‪-‮⁪-⁯﻿]/g
+
 /**
- * Walks the whole clone (no git, symlinks not followed) for nested repositories: any `.git`
- * below the root (file, dir or symlink: a submodule, a worktree pointer, a gitdir: file) and any
- * dir holding git data (HEAD file + objects dir + refs dir: a separate git dir or a bare repo).
- * The root `.git` itself is skipped; snapshotGitDir covers it. Returns problems, [] when clean.
+ * Whether git (or this filesystem) could treat `name` as `.git`: git's protectHFS and protectNTFS
+ * rules (utf8.c is_hfs_dotgit, path.c is_ntfs_dotgit), plus APFS case and normalization folding.
+ * Over-matching is fine; it only holds an item.
+ */
+export function isDotGitName(name) {
+  const n = String(name).replace(HFS_IGNORABLE, '').normalize('NFKC').toLowerCase()
+  return /^(\.git|git~1)[. ]*(:.*)?$/.test(n)
+}
+
+function startsWithGitdir(abs) {
+  let fd
+  try {
+    fd = openSync(abs, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    const buf = Buffer.alloc(16)
+    const n = readSync(fd, buf, 0, 16, 0)
+    return /^\s*gitdir:/i.test(buf.subarray(0, n).toString('latin1'))
+  } catch { return false } finally { if (fd !== undefined) closeSync(fd) }
+}
+
+/**
+ * Walks the whole clone (no git, symlinks not followed) for anything git could treat as a nested
+ * repository: an entry whose name folds to `.git` (any type, see isDotGitName), any regular file
+ * whose content starts with `gitdir:` whatever it is called (a gitfile can point outside the
+ * clone), and any dir holding git data (HEAD + objects + refs, names case-folded). The root's own
+ * `.git` dir is skipped; snapshotGitDir covers it. Also returns a fingerprint of the whole tree
+ * outside the root .git (path, type, size, mtime, inode), so a later walk can prove nothing changed.
  */
 export function scanClone(clone, { maxEntries = 750_000 } = {}) {
   const problems = []
+  const hash = createHash('sha256')
   const stack = ['']
   let seen = 0
-  const isDirAt = (p) => { try { return lstatSync(p).isDirectory() } catch { return false } }
-  const isFileAt = (p) => { try { return lstatSync(p).isFile() } catch { return false } }
   while (stack.length) {
     const rel = stack.pop()
     const abs = rel ? path.join(clone, rel) : clone
     let names
-    try { names = readdirSync(abs) } catch (e) { problems.push(`cannot read ${rel || '.'}: ${e.code}`); continue }
-    if (rel && isFileAt(path.join(abs, 'HEAD')) && isDirAt(path.join(abs, 'objects')) && isDirAt(path.join(abs, 'refs'))) {
-      problems.push(`git repository data at ${rel}/`)
-    }
+    try { names = readdirSync(abs).sort() } catch (e) { problems.push(`cannot read ${rel || '.'}: ${e.code}`); continue }
+    const lower = new Set(names.map((n) => n.toLowerCase()))
+    if (rel && lower.has('head') && lower.has('objects') && lower.has('refs')) problems.push(`git repository data at ${rel}/`)
     for (const name of names) {
-      if (++seen > maxEntries) { problems.push(`more than ${maxEntries} files; not scanned to the end`); return problems }
+      if (++seen > maxEntries) { problems.push(`more than ${maxEntries} files; not scanned to the end`); return { problems, fingerprint: null } }
       const r = rel ? `${rel}/${name}` : name
-      if (!rel && name === '.git') continue
-      if (name === '.git') { problems.push(`nested .git at ${r}`); continue }
       let st
-      try { st = lstatSync(path.join(clone, r)) } catch { continue }
-      if (st.isDirectory()) stack.push(r)
+      try { st = lstatSync(path.join(clone, r)) } catch { problems.push(`${r} vanished during the walk`); continue }
+      if (!rel && name === '.git' && st.isDirectory()) continue
+      const type = st.isDirectory() ? 'd' : st.isFile() ? 'f' : st.isSymbolicLink() ? 'l' : 'o'
+      hash.update(`${r}\0${type}\0${st.size}\0${st.mtimeMs}\0${st.ino}\n`)
+      if (isDotGitName(name)) { problems.push(`nested .git at ${r}`); continue }
+      if (type === 'f' && startsWithGitdir(path.join(clone, r))) { problems.push(`gitdir: pointer file at ${r}`); continue }
+      if (type === 'o') problems.push(`special file at ${r}`)
+      if (type === 'd') stack.push(r)
     }
-    if (problems.length >= 20) break
   }
-  return problems
+  return { problems, fingerprint: hash.digest('hex') }
+}
+
+/** What must not change in the runner's pristine bare repo between its clone and the push. */
+export function snapshotBare(dir) {
+  return JSON.stringify({
+    config: fileHash(path.join(dir, 'config')),
+    hooks: listTree(path.join(dir, 'hooks')),
+    objectsInfo: listTree(path.join(dir, 'objects/info')),
+    info: listTree(path.join(dir, 'info')),
+    risky: RISKY_GIT_PATHS.filter((p) => present(path.join(dir, p))),
+  })
+}
+
+/**
+ * Opens a file the runner will hand to git, refusing a symlink (O_NOFOLLOW) or anything but a
+ * regular file, and returns its bytes. The caller writes them to a runner-only path.
+ */
+export function readRegularNoFollow(abs, maxBytes = 2_000_000_000) {
+  const fd = openSync(abs, constants.O_RDONLY | constants.O_NOFOLLOW)
+  try {
+    const st = fstatSync(fd)
+    if (!st.isFile()) throw new Error(`${path.basename(abs)} is not a regular file`)
+    if (st.size > maxBytes) throw new Error(`${path.basename(abs)} is ${st.size} bytes, over the cap`)
+    return readFileSync(fd)
+  } finally { closeSync(fd) }
 }
 
 /** Mode-160000 entries (gitlinks) in `git ls-tree -r` output. */

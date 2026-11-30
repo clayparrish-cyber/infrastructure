@@ -9,7 +9,7 @@
  * the live group ids are written to a pid file the watchdog process (watchdog.mjs) reads.
  */
 import { spawn } from 'node:child_process'
-import { closeSync, mkdirSync, mkdtempSync, openSync, readdirSync, rmSync, writeFileSync, writeSync } from 'node:fs'
+import { closeSync, mkdirSync, mkdtempSync, openSync, readdirSync, realpathSync, rmSync, writeFileSync, writeSync } from 'node:fs'
 import path from 'node:path'
 
 export const EXIT_GRACE_MS = 5_000
@@ -33,7 +33,7 @@ export function killAll(signal = 'SIGKILL') { for (const c of LIVE) killGroup(c,
 process.on('exit', () => killAll('SIGKILL'))
 
 /**
- * Runs cmd with argv (no shell). Resolves { code, ok, timedOut, stoppedFor, out, err }; never rejects.
+ * Runs cmd with argv (no shell). Resolves { code, ok, timedOut, stoppedFor, truncated, out, err }; never rejects.
  * timeoutMs is required. logFile, when given, gets stdout and stderr as they arrive.
  * onLine(line) returning a non-empty string stops the run with that reason.
  */
@@ -42,7 +42,7 @@ export function run(cmd, args, { cwd, env, timeoutMs, logFile, onLine, maxOut = 
   return new Promise((resolve) => {
     const fd = logFile ? openSync(logFile, 'w') : null
     let out = ''; let err = ''; let partial = ''
-    let timedOut = false; let stoppedFor = null; let settled = false; let exitCode = null
+    let timedOut = false; let stoppedFor = null; let settled = false; let exitCode = null; let truncated = false
     let child
     try {
       child = spawn(cmd, args, { cwd, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
@@ -60,7 +60,7 @@ export function run(cmd, args, { cwd, env, timeoutMs, logFile, onLine, maxOut = 
       LIVE.delete(child); writePids()
       child.stdout.destroy(); child.stderr.destroy()
       if (fd !== null) closeSync(fd)
-      resolve({ code, ok: code === 0 && !timedOut && !stoppedFor, timedOut, stoppedFor, out: out.trim(), err: err.trim() })
+      resolve({ code, ok: code === 0 && !timedOut && !stoppedFor, timedOut, stoppedFor, truncated, out: out.trim(), err: err.trim() })
     }
     // TERM, then KILL after the grace period; if a process that left the group still holds the
     // pipes open, give up on them 5 s later rather than hang.
@@ -72,7 +72,8 @@ export function run(cmd, args, { cwd, env, timeoutMs, logFile, onLine, maxOut = 
     const take = (which) => (buf) => {
       const s = buf.toString()
       if (fd !== null) writeSync(fd, s)
-      if (which === 'out') { if (out.length < maxOut) out += s } else if (err.length < maxOut) err += s
+      // Past maxOut the rest is dropped and `truncated` says so: a caller scanning output must not pass a partial scan.
+      if (which === 'out') { if (out.length + s.length <= maxOut) out += s; else truncated = true } else if (err.length + s.length <= maxOut) err += s; else truncated = true
       if (!onLine || stoppedFor) return
       partial += s
       const lines = partial.split('\n'); partial = lines.pop() ?? ''
@@ -106,4 +107,29 @@ export function makeRunTmp(parent = '/private/tmp') {
     reset() { for (const n of readdirSync(dir)) rmSync(path.join(dir, n), { recursive: true, force: true }); mkdirSync(dir, { recursive: true, mode: 0o700 }) },
     cleanup() { rmSync(dir, { recursive: true, force: true }) },
   }
+}
+
+/**
+ * Kills every process of this user that has its cwd or any open file inside one of `dirs` (lsof).
+ * Run before the post-model walk: a model process that called setsid() left the process group, so
+ * the group kill missed it, and it could still be writing to the clone. Reliability: lsof sees
+ * every process of this user and its cwd and open files at that instant; it cannot see a process
+ * that has nothing open there (one sleeping before it writes by absolute path). The fingerprint
+ * re-check after the bundle covers that case. Returns { ok, killed: [pids], why }.
+ */
+export async function killProcessesIn(dirs, { uid = process.getuid(), lsof = '/usr/sbin/lsof' } = {}) {
+  const roots = dirs.map((d) => { try { return realpathSync(d) } catch { return d } })
+  const inside = (p) => roots.some((r) => p === r || p.startsWith(r + '/'))
+  const mine = new Set([process.pid, process.ppid])
+  const r = await run(lsof, ['-n', '-P', '-w', '-F', 'pn', '-u', String(uid)], { env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' }, timeoutMs: 120_000, maxOut: 512_000_000 })
+  // lsof exits 1 when some files could not be listed; the output is still complete for what it saw.
+  if (r.timedOut || r.truncated || !r.out) return { ok: false, killed: [], why: `lsof ${r.timedOut ? 'timed out' : r.truncated ? 'output truncated' : 'printed nothing'}` }
+  const hits = new Set()
+  let pid = 0
+  for (const line of r.out.split('\n')) {
+    if (line[0] === 'p') pid = Number(line.slice(1))
+    else if (line[0] === 'n' && pid && !mine.has(pid) && inside(line.slice(1))) hits.add(pid)
+  }
+  for (const p of hits) { try { process.kill(-p, 'SIGKILL') } catch { /* not a group leader */ } try { process.kill(p, 'SIGKILL') } catch { /* gone */ } }
+  return { ok: true, killed: [...hits], why: hits.size ? `killed ${hits.size} leftover process(es)` : 'no leftover processes' }
 }
