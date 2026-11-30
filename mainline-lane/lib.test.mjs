@@ -111,7 +111,7 @@ test('reads Codex weekly usage from a rollout file', () => {
   assert.equal(u.resetsAt.getTime(), 1796272783 * 1000)
 })
 
-test('pacing: behind near the reset surges, ahead runs less, ceiling holds, unknown uses the fixed budget', () => {
+test('pacing: behind near the reset surges, ahead runs less, ceiling holds, unknown usage holds', () => {
   const reset = at('2026-11-30T10:00:00')
   const now = at('2026-11-29T23:00:00') // 11 h left
   assert.equal(planNight({ utilization: 0.07, resetsAt: reset }, now, config).mode, 'surge')
@@ -121,9 +121,9 @@ test('pacing: behind near the reset surges, ahead runs less, ceiling holds, unkn
   assert.equal(planNight({ utilization: 0.5, resetsAt: reset }, early, config).mode, 'ahead')
   assert.equal(planNight({ utilization: 0.1, resetsAt: reset }, early, config).mode, 'normal')
   assert.equal(planNight({ utilization: 0.85, resetsAt: reset }, early, config).mode, 'hold')
-  const fixed = planNight(null, now, config)
-  assert.equal(fixed.mode, 'fixed')
-  assert.equal(fixed.maxItems, config.pacing.fallbackItemsPerNight)
+  const unknown = planNight(null, now, config)
+  assert.equal(unknown.mode, 'hold')
+  assert.equal(unknown.maxItems, 0)
 })
 
 test('pacing never runs into overage', () => {
@@ -198,7 +198,7 @@ test('model settings: sandbox on, no network, secrets and GT state unreadable', 
   assert.ok(s.permissions.deny.includes('Bash(git push:*)'))
   assert.ok(s.permissions.deny.some((d) => d.includes('gt-ops')))
   assert.ok(s.permissions.deny.some((d) => d.includes('.codex')))
-  const prof = testProfile({ clone: '/tmp/c', home: '/Users/x', stateDir: '/s' })
+  const prof = testProfile({ clone: '/tmp/c', home: '/Users/x', stateDir: '/s', tmp: '/private/tmp/t' })
   assert.match(prof, /\(deny network\*\)/)
   assert.match(prof, /deny file-write\* \(subpath "\/tmp\/c\/\.git"\)/)
 })

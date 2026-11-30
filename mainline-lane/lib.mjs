@@ -209,8 +209,9 @@ export function parseClaudeRateLimit(text) {
       const utilization = typeof week?.utilization === 'number' ? week.utilization : (typeof i.utilization === 'number' ? i.utilization : null)
       const resetsAt = typeof week?.resetsAt === 'number' ? week.resetsAt : (typeof i.resetsAt === 'number' ? i.resetsAt : null)
       if (utilization === null || resetsAt === null) continue
-      const blocked = Object.values(i.unifiedWindows ?? {}).some((w) => w && w.status && w.status !== 'allowed')
-      found = { utilization, resetsAt: new Date(resetsAt * 1000), status: i.status ?? 'unknown', usingOverage: i.isUsingOverage === true, blocked: blocked || (i.status && i.status !== 'allowed') }
+      // Only a hard stop counts: 'allowed_warning' and other soft states must not kill a healthy build.
+      const blocked = i.status === 'rejected' || Object.values(i.unifiedWindows ?? {}).some((w) => w && w.status === 'rejected')
+      found = { utilization, resetsAt: new Date(resetsAt * 1000), status: i.status ?? 'unknown', usingOverage: i.isUsingOverage === true, blocked }
     } catch { /* not JSON */ }
   }
   return found
@@ -238,11 +239,12 @@ export function parseCodexRateLimits(text) {
 /**
  * How many items tonight. Behind pace near the reset = run more; ahead of pace = run less;
  * past the ceiling = hold (GT's day work needs the headroom). Never into overage: that is money.
- * Unreadable usage = the fixed budget in config.json.
+ * Unreadable usage = hold.
  */
 export function planNight(usage, now, config) {
   const p = config.pacing
-  if (!usage) return { mode: 'fixed', maxItems: p.fallbackItemsPerNight, reason: `weekly usage unreadable; fixed budget of ${p.fallbackItemsPerNight}` }
+  // No reading = no proof the account is outside overage: hold, never guess.
+  if (!usage) return { mode: 'hold', maxItems: 0, reason: 'no rate_limit_event in the usage call; holding so nothing can run into paid overage' }
   if (usage.usingOverage || usage.blocked) return { mode: 'hold', maxItems: 0, reason: `Claude reports ${usage.usingOverage ? 'overage in use' : `status ${usage.status}`}; nothing runs` }
   const hoursLeft = Math.max(0, (usage.resetsAt.getTime() - now.getTime()) / 3_600_000)
   const elapsed = Math.min(1, Math.max(0, 1 - hoursLeft / 168))
@@ -270,14 +272,11 @@ export function shouldStopForUsage(usage, plan) {
  */
 export function overageStop(line) {
   if (!line.includes('"rate_limit_event"')) return null
-  const u = parseClaudeRateLimit(line)
-  if (!u) {
-    // An event without the weekly numbers can still say overage is in use.
-    try { const d = JSON.parse(line); if (d?.rate_limit_info?.isUsingOverage === true) return 'Claude reports overage in use' } catch { /* not JSON */ }
-    return null
-  }
-  if (u.usingOverage) return 'Claude reports overage in use'
-  if (u.blocked) return `Claude reports status ${u.status}`
+  let i
+  try { const d = JSON.parse(line); if (d?.type !== 'rate_limit_event') return null; i = d.rate_limit_info } catch { return null }
+  if (!i) return null
+  if (i.isUsingOverage === true) return 'Claude reports overage in use'
+  if (i.status === 'rejected' || Object.values(i.unifiedWindows ?? {}).some((w) => w?.status === 'rejected')) return 'Claude reports status rejected'
   return null
 }
 
@@ -369,15 +368,24 @@ const FLAG_PATHS = [
   ['a dependency manifest', /(^|\/)package(-lock)?\.json$/],
 ]
 
-export function checkDiff(files, addedLines) {
+export function checkDiff(files, addedLines, { gitlinks = [] } = {}) {
   const blockers = []
   for (const f of files) if (SECRET_FILE.some((r) => r.test(f)) && !SECRET_FILE_OK.some((r) => r.test(f))) blockers.push(`the diff adds or changes ${f}, a secrets file`)
   for (const [label, re] of SECRET_TEXT) if (addedLines.some((l) => re.test(l))) blockers.push(`an added line looks like a ${label}`)
   const holds = []
+  if (gitlinks.length) holds.push(`adds a submodule link (gitlink: ${gitlinks.slice(0, 5).join(', ')})`)
   for (const [label, re] of HOLD_PATHS) { const hit = files.filter((f) => re.test(f)); if (hit.length) holds.push(`changes ${label} (${hit.slice(0, 5).join(', ')})`) }
   const flags = []
   for (const [label, re] of FLAG_PATHS) { const hit = files.find((f) => re.test(f)); if (hit) flags.push(`touches ${label} (${hit})`) }
   return { blockers, holds, flags }
+}
+
+/** What happens to a finished item's commits: 'push', 'hold' on the mini, 'blocked' (secrets), or 'none'. */
+export function pushDecision(check, commits) {
+  if (!commits) return 'none'
+  if (check.blockers.length) return 'blocked'
+  if (check.holds.length) return 'hold'
+  return 'push'
 }
 
 // ── Attempts and expiry ──
@@ -504,15 +512,14 @@ export function claudeSettings(home, stateDir) {
   }
 }
 
-/** Scratch dir for model and test runs (their TMPDIR). Override only for a dry run beside a live lane. */
-export const LANE_TMP = process.env.MAINLINE_LANE_TMP || '/private/tmp/mainline-lane'
+const needTmp = (tmp) => { if (typeof tmp !== 'string' || !tmp.startsWith('/')) throw new Error('a per-run tmp dir is required'); return tmp }
 
 /** The whole environment of a model or test run. Nothing from the runner (the CC key) leaks in. */
-export function sandboxEnv({ home, user, nodeBin }) {
+export function sandboxEnv({ home, user, nodeBin, tmp }) {
   return {
     HOME: home, USER: user, LOGNAME: user,
     PATH: `/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:${nodeBin}:${home}/.local/bin`,
-    TMPDIR: LANE_TMP, LANG: 'en_US.UTF-8', LC_ALL: 'en_US.UTF-8', CI: '1',
+    TMPDIR: needTmp(tmp), LANG: 'en_US.UTF-8', LC_ALL: 'en_US.UTF-8', CI: '1',
     NEXT_TELEMETRY_DISABLED: '1',
   }
 }
@@ -527,26 +534,28 @@ export const DENIED_EXEC = [
 ]
 
 /** Environment for `npm ci`: no runner secrets (the CC key), lifecycle scripts off by flag too. */
-export function installEnv({ home, nodeBin }) {
+export function installEnv({ home, nodeBin, tmp }) {
   return {
     HOME: home, PATH: `/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:${nodeBin}`, LANG: 'en_US.UTF-8', CI: '1',
-    TMPDIR: LANE_TMP, npm_config_ignore_scripts: 'true', npm_config_update_notifier: 'false', npm_config_fund: 'false', npm_config_audit: 'false',
+    TMPDIR: needTmp(tmp), npm_config_ignore_scripts: 'true', npm_config_update_notifier: 'false', npm_config_fund: 'false', npm_config_audit: 'false',
   }
 }
 
-/** Environment for `npm rebuild` (the install scripts) under the test sandbox: cache in LANE_TMP, no ~/.npmrc. */
-export function rebuildEnv(base) {
-  return { ...base, npm_config_cache: `${LANE_TMP}/npm-cache`, npm_config_userconfig: '/dev/null', npm_config_update_notifier: 'false' }
+/** Environment for `npm rebuild` (the install scripts) under the test sandbox: cache in the run's tmp, no ~/.npmrc. */
+export function rebuildEnv(base, tmp) {
+  return { ...base, npm_config_cache: `${needTmp(tmp)}/npm-cache`, npm_config_userconfig: '/dev/null', npm_config_update_notifier: 'false' }
 }
 
 const sbq = (s) => `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
 
 /**
- * Seatbelt profile for the runner's own test run (sandbox-exec). Tests run code the model wrote:
- * no network, no writes outside the clone and LANE_TMP, no writes to .git (a planted hook would
- * run at push), no reads of secrets or Lexar.
+ * Seatbelt profile for code that touches what the model wrote (sandbox-exec): the runner's test
+ * run, the install scripts, the probe, and (gitWritable) the runner's own local git on the clone.
+ * No network, no writes outside the clone and this run's tmp, no writes to .git unless gitWritable
+ * (a planted hook would run at push), no reads of secrets or Lexar, no launchctl.
  */
-export function testProfile({ clone, home, stateDir }) {
+export function testProfile({ clone, home, stateDir, tmp, gitWritable = false }) {
+  needTmp(tmp)
   const reads = [
     `(subpath ${sbq(`${home}/.claude`)})`, `(subpath ${sbq(`${home}/.ssh`)})`, `(subpath ${sbq(`${home}/.config/gh`)})`,
     `(subpath ${sbq(`${home}/.codex`)})`, `(subpath ${sbq(`${home}/.gt-secrets`)})`, `(literal ${sbq(`${home}/.netrc`)})`,
@@ -557,12 +566,12 @@ export function testProfile({ clone, home, stateDir }) {
     '(version 1)',
     '(allow default)',
     '(deny network*)',
-    `(allow network* (local unix-socket (subpath ${sbq(LANE_TMP)})))`,
-    `(allow network* (remote unix-socket (subpath ${sbq(LANE_TMP)})))`,
+    `(allow network* (local unix-socket (subpath ${sbq(tmp)})))`,
+    `(allow network* (remote unix-socket (subpath ${sbq(tmp)})))`,
     '(deny appleevent-send)',
     `(deny process-exec ${DENIED_EXEC.map((p) => `(literal ${sbq(p)})`).join(' ')})`,
-    `(deny file-write* (require-not (require-any (subpath ${sbq(clone)}) (subpath ${sbq(LANE_TMP)}) (subpath "/dev"))))`,
-    `(deny file-write* (subpath ${sbq(`${clone}/.git`)}))`,
+    `(deny file-write* (require-not (require-any (subpath ${sbq(clone)}) (subpath ${sbq(tmp)}) (subpath "/dev"))))`,
+    ...(gitWritable ? [] : [`(deny file-write* (subpath ${sbq(`${clone}/.git`)}))`]),
     `(deny file-read* ${reads.join(' ')})`,
     '',
   ].join('\n')

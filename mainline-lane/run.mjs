@@ -13,21 +13,22 @@
  * Never merges. Writes latest.md and summary.txt. Exit 1 when queued work produced nothing.
  * Needs COMMAND_CENTER_API_KEY (run-lane.sh passes it from runner.env); model runs never see it.
  */
-import { spawnSync } from 'node:child_process'
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
+import { appendFileSync, copyFileSync, realpathSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  LANE_TMP, afterFailure, branchName, canStart, checkDiff, claudeSettings, clearAttempts, expiredBlocked, gtGate, gtLockHeld,
+  afterFailure, branchName, canStart, checkDiff, claudeSettings, clearAttempts, expiredBlocked, gtGate, gtLockHeld,
   installEnv, itemDeadline, localDate, nextAt, nightOf, nightVerdict, overageStop, parseClaudeRateLimit, parseGtReport, parseResult,
   parseSpec, parseStreamResult, pickItems, planNight, prBody, probePassed, promptVars, rebuildEnv, renderPrompt, renderReport,
-  resolveTestCommand, sandboxEnv, shouldStopForUsage, strategyPrompt, summaryLine, taggedFromLog, taggedFromText, testProfile,
+  pushDecision, resolveTestCommand, sandboxEnv, shouldStopForUsage, strategyPrompt, summaryLine, taggedFromLog, taggedFromText, testProfile,
   weekTotals, codexAllowed,
 } from './lib.mjs'
 import { latestCodexUsage, loadConfig, makeImage, strategyMemo } from './codex.mjs'
-import { gitEnv, gitTamper, hardenedConfig, pushArgs, snapshotGitDir } from './gitsafe.mjs'
-import { killAll, run } from './proc.mjs'
+import { gitEnv, gitTamper, hardenedConfig, readInside, rmInside, snapshotGitDir } from './gitsafe.mjs'
+import { killAll, makeRunTmp, run, setPidFile } from './proc.mjs'
+import { checkClone, exportWork, importWork, inspectWork, pushWork } from './work.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const HOME = os.homedir()
@@ -61,8 +62,9 @@ const ident = (k) => sh('git', ['config', '--global', k], HOME, { env: { HOME, P
 const GIT_ID = { userName: ident('user.name'), userEmail: ident('user.email') }
 const GIT_C = hardenedConfig({ ghBinary: GH, ...GIT_ID })
 const GIT_ENV = gitEnv({ home: HOME, pathEnv: BASE_PATH })
-const git = (cwd, ...args) => sh('git', [...GIT_C, ...args], cwd, { env: GIT_ENV })
-const gitNet = (cwd, args, timeoutMs) => run('git', [...GIT_C, ...args], { cwd, env: GIT_ENV, timeoutMs })
+/** Runner git on trusted dirs only: the runner clone, a fresh clone before the model runs, the pristine repo. */
+const gitT = (cwd, args, timeoutMs = 120_000) => run('git', [...GIT_C, ...args], { cwd, env: GIT_ENV, timeoutMs })
+const WORK_GIT = { home: HOME, pathEnv: BASE_PATH, ghBinary: GH }
 const readJson = (f, fb) => { try { return JSON.parse(readFileSync(f, 'utf8')) } catch { return fb } }
 
 // ── Command Center through the cc CLI bundled in this repo (JSON when stdout is not a TTY) ──
@@ -91,8 +93,11 @@ function makeCc(runner, dryRun) {
 
 // ── Claude ──
 
-function resetTmp() { rmSync(LANE_TMP, { recursive: true, force: true }); mkdirSync(LANE_TMP, { mode: 0o700 }) }
-const envFor = () => sandboxEnv({ home: HOME, user: process.env.USER ?? '', nodeBin: path.dirname(process.execPath) })
+// This run's own tmp (mkdtemp): never a shared fixed path, so a dry run cannot wipe a live run's.
+const TMP = makeRunTmp()
+process.on('exit', () => TMP.cleanup())
+const resetTmp = () => TMP.reset()
+const envFor = () => sandboxEnv({ home: HOME, user: process.env.USER ?? '', nodeBin: path.dirname(process.execPath), tmp: TMP.dir })
 
 async function runClaude({ cwd, prompt, model, effort, maxTurns, tools, settingsFile, logFile, deadline }) {
   // Stops at the deadline, or the moment a rate_limit_event shows overage in use (paid overage is money).
@@ -111,15 +116,16 @@ async function runClaude({ cwd, prompt, model, effort, maxTurns, tools, settings
 
 /** A one-turn haiku call whose stream carries the weekly rate_limit_event. Costs a few cents equivalent. */
 async function readClaudeUsage(runDir) {
-  const dir = path.join(LANE_TMP + '-usage'); mkdirSync(dir, { recursive: true })
+  const dir = path.join(path.dirname(TMP.dir), `${path.basename(TMP.dir)}-usage`); mkdirSync(dir, { recursive: true })
   const r = await runClaude({ cwd: dir, prompt: 'Reply with the word ok.', model: 'haiku', maxTurns: 1, tools: '', logFile: path.join(runDir, 'usage-probe.log'), deadline: new Date(Date.now() + 2 * 60_000) })
   rmSync(dir, { recursive: true, force: true })
   return r.usage
 }
 
-/** A command under the runner's Seatbelt profile (no network, writes only in `clone` and LANE_TMP). */
+/** A command under the runner's Seatbelt profile (no network, writes only in `clone` and this run's tmp). */
 async function runSandboxed({ clone, cwd, cmd, state, profileFile, logFile, timeoutMs, env }) {
-  writeFileSync(profileFile, testProfile({ clone, home: HOME, stateDir: state }))
+  // Seatbelt matches real paths, so resolve symlinks first.
+  writeFileSync(profileFile, testProfile({ clone: realpathSync(clone), home: HOME, stateDir: state, tmp: realpathSync(TMP.dir) }))
   return run('/usr/bin/sandbox-exec', ['-f', profileFile, ...cmd], { cwd, env: env ?? envFor(), logFile, timeoutMs })
 }
 
@@ -142,9 +148,15 @@ async function runTests({ dir, workdir, command, state, runDir, short, deadline 
 async function prepareClone(repo, dir, branch, workdir, { state, runDir, short }) {
   rmSync(dir, { recursive: true, force: true })
   mkdirSync(path.dirname(dir), { recursive: true })
-  let r = await gitNet(path.dirname(dir), ['clone', '-q', '--filter=blob:none', `https://github.com/${repo}.git`, dir], 10 * 60_000)
+  // The pristine repo: a bare clone only the runner writes. Everything unsandboxed after the model
+  // run (diff, scan, push) happens here, never in the model's clone.
+  const pristine = path.join(runDir, `pristine-${short}.git`)
+  rmSync(pristine, { recursive: true, force: true })
+  let r = await gitT(runDir, ['clone', '-q', '--bare', '--filter=blob:none', `https://github.com/${repo}.git`, pristine], 10 * 60_000)
+  if (!r.ok) throw new Error(`git clone --bare ${repo} failed${r.timedOut ? ' (timed out)' : ''}: ${r.err.slice(0, 200)}`)
+  r = await gitT(path.dirname(dir), ['clone', '-q', '--filter=blob:none', `https://github.com/${repo}.git`, dir], 10 * 60_000)
   if (!r.ok) throw new Error(`git clone ${repo} failed${r.timedOut ? ' (timed out)' : ''}: ${r.err.slice(0, 200)}`)
-  let g = git(dir, 'checkout', '-q', '-b', branch)
+  let g = await gitT(dir, ['checkout', '-q', '-b', branch])
   if (!g.ok) throw new Error(`git checkout failed: ${g.err}`)
   appendFileSync(path.join(dir, '.git/info/exclude'), '\n.ml/\n')
   mkdirSync(path.join(dir, '.ml'), { recursive: true })
@@ -153,22 +165,17 @@ async function prepareClone(repo, dir, branch, workdir, { state, runDir, short }
   const warnings = []
   if (existsSync(path.join(wd, 'package-lock.json'))) {
     const nodeBin = path.dirname(process.execPath)
-    r = await run('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: wd, env: installEnv({ home: HOME, nodeBin }), timeoutMs: 15 * 60_000, logFile: path.join(runDir, `npm-ci-${short}.log`) })
+    r = await run('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: wd, env: installEnv({ home: HOME, nodeBin, tmp: TMP.dir }), timeoutMs: 15 * 60_000, logFile: path.join(runDir, `npm-ci-${short}.log`) })
     if (!r.ok) throw new Error(`npm ci failed in ${workdir}${r.timedOut ? ' (timed out)' : ''}: ${r.err.slice(-300)}`)
     resetTmp()
-    r = await runSandboxed({ clone: dir, cwd: wd, cmd: ['npm', 'rebuild', '--foreground-scripts'], state, profileFile: path.join(runDir, `rebuild-${short}.sb`), logFile: path.join(runDir, `npm-rebuild-${short}.log`), timeoutMs: 10 * 60_000, env: rebuildEnv(envFor()) })
+    r = await runSandboxed({ clone: dir, cwd: wd, cmd: ['npm', 'rebuild', '--foreground-scripts'], state, profileFile: path.join(runDir, `rebuild-${short}.sb`), logFile: path.join(runDir, `npm-rebuild-${short}.log`), timeoutMs: 10 * 60_000, env: rebuildEnv(envFor(), TMP.dir) })
     if (!r.ok) warnings.push(`install scripts (npm rebuild, sandboxed) failed${r.timedOut ? ' (timed out)' : ` (exit ${r.code})`}; see npm-rebuild-${short}.log`)
   }
-  g = git(dir, 'rev-parse', '--verify', 'HEAD^{commit}')
+  g = await gitT(dir, ['rev-parse', '--verify', 'HEAD^{commit}'])
   if (!g.ok) throw new Error(`git rev-parse failed: ${g.err}`)
-  return { base: g.out, snapshot: snapshotGitDir(dir), warnings }
-}
-
-function diffOf(dir, base, sha) {
-  const files = git(dir, 'diff', '--no-ext-diff', '--no-textconv', '--name-only', base, sha).out.split('\n').filter(Boolean)
-  const added = git(dir, 'diff', '--no-ext-diff', '--no-textconv', '-U0', base, sha).out.split('\n').filter((l) => l.startsWith('+') && !l.startsWith('+++'))
-  const commits = Number(git(dir, 'rev-list', '--count', `${base}..${sha}`).out) || 0
-  return { files, added, commits }
+  const inPristine = await gitT(pristine, ['cat-file', '-e', `${g.out}^{commit}`])
+  if (!inPristine.ok) throw new Error(`main moved between the two clones (${g.out.slice(0, 8)} not in the pristine repo); retry`)
+  return { base: g.out, snapshot: snapshotGitDir(dir), pristine, warnings }
 }
 
 function gtLockAlive(gtState) {
@@ -187,7 +194,7 @@ function gtLockAlive(gtState) {
 async function sandboxProbe({ state, runDir, settingsFile, night, config, withModel }) {
   const dir = path.join(state, 'work', `${night}-probe`)
   rmSync(dir, { recursive: true, force: true }); mkdirSync(path.join(dir, '.ml'), { recursive: true })
-  const init = git(dir, 'init', '-q')
+  const init = await gitT(dir, ['init', '-q'])
   if (!init.ok) return { ok: false, why: `could not make the probe repo: ${init.err}` }
   copyFileSync(path.join(HERE, 'probe.mjs'), path.join(dir, '.ml/probe.mjs'))
   const before = snapshotGitDir(dir)
@@ -206,14 +213,28 @@ async function sandboxProbe({ state, runDir, settingsFile, night, config, withMo
   return { ok: bad.length === 0, why: bad.length ? bad.join('; ') : `model sandbox: ${model.why}; test sandbox: ${gate.why}` }
 }
 
-/** Keeps a clone on the mini for a person (no push): moved under state/held, node_modules dropped. */
+/** Keeps a clone on the mini for a person (no push, no git): moved under state/held, node_modules dropped. */
 function holdOnMini(dir, state, name, workdir) {
   const dest = path.join(state, 'held', name)
   mkdirSync(path.dirname(dest), { recursive: true })
   rmSync(dest, { recursive: true, force: true })
-  for (const nm of new Set([path.join(dir, 'node_modules'), path.join(dir, workdir, 'node_modules')])) rmSync(nm, { recursive: true, force: true })
+  // rmInside refuses a node_modules that resolves outside the clone (a symlink the model planted).
+  for (const nm of new Set(['node_modules', path.join(workdir, 'node_modules')])) rmInside(dir, nm)
   renameSync(dir, dest)
   return dest
+}
+
+/**
+ * The watchdog is its own process, so it fires even while this one is blocked in a sync call.
+ * It kills this process and every child group (pid file) at the deadline, and exits when we do.
+ */
+function startWatchdog({ runDir, deadline, summaryFile, night }) {
+  const pidFile = path.join(runDir, 'children.pids')
+  setPidFile(pidFile)
+  const w = spawn(process.execPath, [path.join(HERE, 'watchdog.mjs'), String(process.pid), String(deadline.getTime()), pidFile, summaryFile, night], { detached: true, stdio: 'ignore' })
+  w.unref()
+  process.on('exit', () => { try { process.kill(w.pid, 'SIGTERM') } catch { /* gone */ } })
+  return w
 }
 
 async function main() {
@@ -228,17 +249,14 @@ async function main() {
   const hardStop = nextAt(runStart, config.hardStop)
   const runDir = path.join(state, 'runs', `${localDate(runStart)}-${runStart.toTimeString().slice(0, 8).replace(/:/g, '')}`)
   mkdirSync(runDir, { recursive: true })
-  const runnerSha = git(runner, 'rev-parse', 'HEAD').out || 'unknown'
+  const runnerSha = (await gitT(runner, ['rev-parse', 'HEAD'])).out || 'unknown'
   log(`night ${night}, runner ${runnerSha.slice(0, 8)}, hard stop ${hardStop.toLocaleString()}${dryRun ? ' (dry run)' : ''}`)
 
-  // Watchdog: nothing may hold the lock past the window. Kills every child group and fails loudly.
+  // Watchdog: nothing may hold the lock past the window. A separate process; see watchdog.mjs.
   const watchdogAt = new Date(hardStop.getTime() + config.watchdogMinutes * 60_000)
-  setTimeout(() => {
-    log(`ERROR: watchdog: still running ${config.watchdogMinutes} min after the ${config.hardStop} stop; killing children and exiting`)
-    killAll('SIGKILL')
-    if (!dryRun) { try { writeFileSync(path.join(state, 'summary.txt'), `Mainline lane ${night}: FAILED · watchdog stopped a run still going ${config.watchdogMinutes} min after the ${config.hardStop} stop\n`) } catch { /* best effort */ } }
-    process.exit(1)
-  }, Math.max(60_000, watchdogAt.getTime() - Date.now())).unref()
+  startWatchdog({ runDir, deadline: watchdogAt, summaryFile: dryRun ? '-' : path.join(state, 'summary.txt'), night })
+  process.on('SIGTERM', () => { log('ERROR: SIGTERM (watchdog or launchd); killing children and exiting'); killAll('SIGKILL'); process.exit(1) })
+  log(`run tmp ${TMP.dir}; watchdog at ${watchdogAt.toLocaleTimeString()}`)
 
   // 1. GT first (read only): wait for its night build, then skip if GT work is still queued.
   const waitUntil = nextAt(runStart, config.gt.waitUntil)
@@ -321,7 +339,7 @@ async function main() {
     const branch = branchName(item.id, item.title, runStart)
     const dir = path.join(state, 'work', `${night}-${short}`)
     try {
-      const { base, snapshot, warnings } = await prepareClone(spec.repo, dir, branch, spec.workdir, { state, runDir, short })
+      const { base, snapshot, pristine, warnings } = await prepareClone(spec.repo, dir, branch, spec.workdir, { state, runDir, short })
       for (const w of warnings) log(`${short}: WARN: ${w}`)
       const testCommand = resolveTestCommand(spec, existsSync(path.join(dir, spec.workdir, 'package.json')) ? readFileSync(path.join(dir, spec.workdir, 'package.json'), 'utf8') : null)
       if (!testCommand) {
@@ -369,34 +387,37 @@ async function main() {
       }
 
       // The clone is untrusted now. Before the runner's git touches it, check .git was not changed.
-      const tamper = gitTamper(snapshot, snapshotGitDir(dir))
-      if (tamper.length) {
-        const kept = holdOnMini(dir, state, `${night}-${short}-tampered`, spec.workdir)
-        const why = tamper.join('; ')
-        log(`${short}: ERROR: .git changed during the model run (${why}); held at ${kept}`)
-        cc.update(item.id, `Mainline lane held this on the mini and ran no git on it: ${why} during the model run. The runner's git would have trusted that. Clone kept at ${kept}.`, 'triaged', config.actor)
-        cc.alert(`Mainline lane: .git changed during a build (CC ${short})`, `${why}. Nothing was pushed. Clone kept at ${kept}. Log: ${path.join(runDir, `claude-${short}.log`)}`, config)
-        reports.push({ id: item.id, title: item.title, outcome: 'held', detail: `.git changed during the run (${why}); nothing pushed`, stats })
+      // The clone is untrusted now. Filesystem checks first, no git: .git unchanged and no nested
+      // repository anywhere (a nested repo's config runs in any git that touches the clone).
+      const unsafe = checkClone(dir, snapshot)
+      if (unsafe.length) {
+        const kept = holdOnMini(dir, state, `${night}-${short}-unsafe`, spec.workdir)
+        const why = unsafe.slice(0, 6).join('; ')
+        log(`${short}: ERROR: unsafe clone after the model run (${why}); held at ${kept}, no git run`)
+        cc.update(item.id, `Mainline lane held this on the mini and ran no git on it: ${why}. Git run on that clone could execute code the run wrote, outside the sandbox. Clone kept at ${kept}.`, 'triaged', config.actor)
+        cc.alert(`Mainline lane: unsafe clone after a build (CC ${short})`, `${why}. Nothing was pushed and no git ran on it. Clone kept at ${kept}. Log: ${path.join(runDir, `claude-${short}.log`)}`, config)
+        reports.push({ id: item.id, title: item.title, outcome: 'held', detail: `unsafe clone (${why}); nothing pushed`, stats })
         continue
       }
 
-      let result = parseResult(existsSync(path.join(dir, '.ml/result.json')) ? readFileSync(path.join(dir, '.ml/result.json'), 'utf8') : null)
+      let result = parseResult(readInside(dir, '.ml/result.json'))
       if (!result) result = { outcome: 'failed', summary: killed ? 'Stopped at the time limit before it reported a result.' : `The run ended without a result file (${stats?.subtype ?? 'no result line'}).` }
-      if (git(dir, 'status', '--porcelain').out) {
-        git(dir, 'add', '-A')
-        git(dir, 'commit', '-q', '-m', 'Mainline lane: work left uncommitted when the run ended\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>')
+      // Sandboxed git in the clone: commit leftovers and bundle base..HEAD. Then everything else
+      // happens in the pristine repo.
+      const ex = await exportWork({ clone: dir, base, tmp: TMP.dir, home: HOME, stateDir: state, runDir, short, pathEnv: BASE_PATH, ident: GIT_ID, message: 'Mainline lane: work left uncommitted when the run ended\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>' })
+      if (!ex.ok) throw new Error(`sandboxed git: ${ex.why}`)
+      let sha = base; let diff = { files: [], added: [], commits: 0, gitlinks: [], descends: true }
+      if (ex.commits > 0) {
+        sha = await importWork({ pristine, bundle: ex.bundle, expectSha: ex.sha, ...WORK_GIT })
+        diff = await inspectWork({ pristine, base, sha, ...WORK_GIT })
+        if (!diff.descends) throw new Error(`HEAD ${sha.slice(0, 8)} does not descend from main at ${base.slice(0, 8)}`)
       }
-      const head = git(dir, 'rev-parse', '--verify', 'HEAD^{commit}')
-      const sha = head.ok ? head.out : null
-      if (!sha || !git(dir, 'merge-base', '--is-ancestor', base, sha).ok) {
-        throw new Error(`HEAD ${sha ? sha.slice(0, 8) : '(none)'} does not descend from main at ${base.slice(0, 8)}`)
-      }
-      const diff = diffOf(dir, base, sha)
-      const check = checkDiff(diff.files, diff.added)
+      const check = checkDiff(diff.files, diff.added, { gitlinks: diff.gitlinks })
       // Empty is failure: "done" with nothing committed did not happen.
       if (result.outcome === 'done' && diff.commits === 0) result = { ...result, outcome: 'failed', summary: `Reported done but committed nothing. ${result.summary}` }
-      if (check.blockers.length) result = { ...result, outcome: 'failed', summary: `Not pushed: ${check.blockers.join('; ')}. ${result.summary}` }
-      else if (check.holds.length && diff.commits > 0) {
+      const decision = pushDecision(check, diff.commits)
+      if (decision === 'blocked') result = { ...result, outcome: 'failed', summary: `Not pushed: ${check.blockers.join('; ')}. ${result.summary}` }
+      else if (decision === 'hold') {
         const kept = holdOnMini(dir, state, `${night}-${short}`, spec.workdir)
         const why = check.holds.join('; ')
         log(`${short}: held on the mini: ${why}`)
@@ -410,10 +431,10 @@ async function main() {
         const tests = `${result.tests ?? 'not reported'}. Runner: ${t.summary}`
         result = t.ok ? { ...result, tests } : { ...result, outcome: 'failed', tests, summary: `No PR: ${t.summary}. ${result.summary}` }
       }
-      // Pushes the resolved commit to the URL built from config.json, never to a named remote.
+      // From the pristine repo, to the URL built from config.json, as the SHA from the bundle.
       const push = async () => {
-        if (diff.commits === 0 || check.blockers.length || check.holds.length) return false
-        const r = await gitNet(dir, pushArgs({ repo: spec.repo, config, sha, branch }), 5 * 60_000)
+        if (decision !== 'push') return false
+        const r = await pushWork({ pristine, repo: spec.repo, config, sha, branch, ...WORK_GIT })
         if (!r.ok) log(`${short}: push failed${r.timedOut ? ' (timed out)' : ''}: ${r.err.slice(0, 300)}`)
         return r.ok
       }
@@ -459,6 +480,7 @@ async function main() {
       reports.push({ id: item.id, title: item.title, outcome: 'failed', detail: `runner error: ${msg}` })
     }
     rmSync(dir, { recursive: true, force: true })
+    rmSync(path.join(runDir, `pristine-${short}.git`), { recursive: true, force: true })
   }
   if (stopReason) extra.push(`Stopped early: ${stopReason}.`)
 

@@ -49,7 +49,6 @@
     "pollSeconds": 120
   },
   "pacing": {
-    "fallbackItemsPerNight": 2,
     "aheadItems": 1,
     "normalItems": 3,
     "surgeItems": 8,
