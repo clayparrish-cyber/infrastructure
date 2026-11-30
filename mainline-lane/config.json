@@ -38,6 +38,8 @@
   "maxFailures": 2,
   "blockedExpiryDays": 14,
   "holdAlertNights": 3,
+  "watchdogMinutes": 30,
+  "probeModel": "sonnet",
   "gt": {
     "stateDir": "~/Library/Application Support/gt-ops/night-build",
     "assignee": "night-build",
@@ -55,7 +57,7 @@
     "surgeHours": 48,
     "ceiling": 0.8,
     "finalHours": 24,
-    "ceilingFinal": 0.95
+    "ceilingFinal": 0.85
   },
   "codex": {
     "binary": "/Applications/ChatGPT.app/Contents/Resources/codex",

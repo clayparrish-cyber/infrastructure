@@ -13,18 +13,21 @@
  * Never merges. Writes latest.md and summary.txt. Exit 1 when queued work produced nothing.
  * Needs COMMAND_CENTER_API_KEY (run-lane.sh passes it from runner.env); model runs never see it.
  */
-import { spawn, spawnSync } from 'node:child_process'
-import { appendFileSync, closeSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  LANE_TMP, afterFailure, branchName, canStart, checkDiff, claudeSettings, clearAttempts, expiredBlocked, gtGate,
-  itemDeadline, localDate, nextAt, nightOf, nightVerdict, parseClaudeRateLimit, parseGtReport, parseResult, parseSpec,
-  parseStreamResult, pickItems, planNight, prBody, promptVars, renderPrompt, renderReport, resolveTestCommand,
-  sandboxEnv, shouldStopForUsage, strategyPrompt, summaryLine, testProfile, weekTotals, codexAllowed,
+  LANE_TMP, afterFailure, branchName, canStart, checkDiff, claudeSettings, clearAttempts, expiredBlocked, gtGate, gtLockHeld,
+  installEnv, itemDeadline, localDate, nextAt, nightOf, nightVerdict, overageStop, parseClaudeRateLimit, parseGtReport, parseResult,
+  parseSpec, parseStreamResult, pickItems, planNight, prBody, probePassed, promptVars, rebuildEnv, renderPrompt, renderReport,
+  resolveTestCommand, sandboxEnv, shouldStopForUsage, strategyPrompt, summaryLine, taggedFromLog, taggedFromText, testProfile,
+  weekTotals, codexAllowed,
 } from './lib.mjs'
 import { latestCodexUsage, loadConfig, makeImage, strategyMemo } from './codex.mjs'
+import { gitEnv, gitTamper, hardenedConfig, pushArgs, snapshotGitDir } from './gitsafe.mjs'
+import { killAll, run } from './proc.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const HOME = os.homedir()
@@ -43,12 +46,23 @@ function log(msg) {
   if (LOG_FILE) appendFileSync(LOG_FILE, line + '\n')
 }
 
+/** Quick local commands only (no network, no grandchildren); every call has a timeout. */
 function sh(cmd, args, cwd, opts = {}) {
-  const r = spawnSync(cmd, args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: opts.timeoutMs, env: opts.env ?? process.env })
-  return { ok: r.status === 0, out: (r.stdout ?? '').trim(), err: (r.stderr ?? '').trim() }
+  const r = spawnSync(cmd, args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: opts.timeoutMs ?? 60_000, env: opts.env ?? process.env })
+  return { ok: r.status === 0, out: (r.stdout ?? '').trim(), err: (r.stderr ?? '').trim() || (r.error ? String(r.error.message) : '') }
 }
-// Hooks off for every git call the runner makes: a model could plant one, and push runs unsandboxed.
-const git = (cwd, ...args) => sh('git', ['-c', 'core.hooksPath=/dev/null', ...args], cwd)
+
+// ── The runner's git: hermetic, on a clone the model wrote to (see gitsafe.mjs) ──
+const findBin = (name) => ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin'].map((d) => path.join(d, name)).find((p) => existsSync(p)) ?? null
+const GH = findBin('gh')
+const BASE_PATH = '/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin'
+// Clay's identity, read once from the global config (not from any clone), for the runner's own commit.
+const ident = (k) => sh('git', ['config', '--global', k], HOME, { env: { HOME, PATH: BASE_PATH } }).out
+const GIT_ID = { userName: ident('user.name'), userEmail: ident('user.email') }
+const GIT_C = hardenedConfig({ ghBinary: GH, ...GIT_ID })
+const GIT_ENV = gitEnv({ home: HOME, pathEnv: BASE_PATH })
+const git = (cwd, ...args) => sh('git', [...GIT_C, ...args], cwd, { env: GIT_ENV })
+const gitNet = (cwd, args, timeoutMs) => run('git', [...GIT_C, ...args], { cwd, env: GIT_ENV, timeoutMs })
 const readJson = (f, fb) => { try { return JSON.parse(readFileSync(f, 'utf8')) } catch { return fb } }
 
 // ── Command Center through the cc CLI bundled in this repo (JSON when stdout is not a TTY) ──
@@ -81,6 +95,7 @@ function resetTmp() { rmSync(LANE_TMP, { recursive: true, force: true }); mkdirS
 const envFor = () => sandboxEnv({ home: HOME, user: process.env.USER ?? '', nodeBin: path.dirname(process.execPath) })
 
 async function runClaude({ cwd, prompt, model, effort, maxTurns, tools, settingsFile, logFile, deadline }) {
+  // Stops at the deadline, or the moment a rate_limit_event shows overage in use (paid overage is money).
   resetTmp()
   const args = [
     '--model', model, ...(effort ? ['--effort', effort] : []), '-p', prompt,
@@ -89,15 +104,9 @@ async function runClaude({ cwd, prompt, model, effort, maxTurns, tools, settings
     '--disable-slash-commands', '--tools', tools,
     '--max-turns', String(maxTurns), '--no-session-persistence', '--output-format', 'stream-json', '--verbose',
   ]
-  const fd = openSync(logFile, 'w')
-  const child = spawn(CLAUDE, args, { cwd, env: envFor(), stdio: ['ignore', fd, fd] })
-  let killed = false
-  const timer = setTimeout(() => { killed = true; child.kill('SIGTERM'); setTimeout(() => child.kill('SIGKILL'), 10_000).unref() }, Math.max(60_000, deadline.getTime() - Date.now()))
-  await new Promise((resolve) => { child.on('close', resolve); child.on('error', resolve) })
-  clearTimeout(timer)
-  closeSync(fd)
+  const r = await run(CLAUDE, args, { cwd, env: envFor(), logFile, timeoutMs: Math.max(60_000, deadline.getTime() - Date.now()), onLine: overageStop })
   const text = existsSync(logFile) ? readFileSync(logFile, 'utf8') : ''
-  return { killed, stats: parseStreamResult(text), usage: parseClaudeRateLimit(text) }
+  return { killed: r.timedOut, stoppedFor: r.stoppedFor, stats: parseStreamResult(text), usage: parseClaudeRateLimit(text) }
 }
 
 /** A one-turn haiku call whose stream carries the weekly rate_limit_event. Costs a few cents equivalent. */
@@ -108,56 +117,103 @@ async function readClaudeUsage(runDir) {
   return r.usage
 }
 
+/** A command under the runner's Seatbelt profile (no network, writes only in `clone` and LANE_TMP). */
+async function runSandboxed({ clone, cwd, cmd, state, profileFile, logFile, timeoutMs, env }) {
+  writeFileSync(profileFile, testProfile({ clone, home: HOME, stateDir: state }))
+  return run('/usr/bin/sandbox-exec', ['-f', profileFile, ...cmd], { cwd, env: env ?? envFor(), logFile, timeoutMs })
+}
+
 /** The runner's own test run on the committed work, under the Seatbelt profile. */
 async function runTests({ dir, workdir, command, state, runDir, short, deadline }) {
   resetTmp()
-  const profile = path.join(runDir, `test-${short}.sb`)
-  writeFileSync(profile, testProfile({ clone: dir, home: HOME, stateDir: state }))
   const logFile = path.join(runDir, `test-${short}.log`)
-  const fd = openSync(logFile, 'w')
-  const child = spawn('/usr/bin/sandbox-exec', ['-f', profile, '/bin/sh', '-c', command], { cwd: path.join(dir, workdir), env: envFor(), stdio: ['ignore', fd, fd] })
-  let timedOut = false
-  const timer = setTimeout(() => { timedOut = true; child.kill('SIGTERM'); setTimeout(() => child.kill('SIGKILL'), 10_000).unref() }, Math.max(60_000, deadline.getTime() - Date.now()))
-  const code = await new Promise((resolve) => { child.on('close', resolve); child.on('error', () => resolve(-1)) })
-  clearTimeout(timer)
-  closeSync(fd)
+  const r = await runSandboxed({ clone: dir, cwd: path.join(dir, workdir), cmd: ['/bin/sh', '-c', command], state, profileFile: path.join(runDir, `test-${short}.sb`), logFile, timeoutMs: Math.max(60_000, deadline.getTime() - Date.now()) })
   const tail = readFileSync(logFile, 'utf8').replace(/\x1b\[[0-9;]*m/g, '').slice(-600)
-  const ok = code === 0 && !timedOut
-  return { ok, summary: ok ? `\`${command}\` passed (runner, sandboxed)` : timedOut ? `\`${command}\` did not finish in time` : `\`${command}\` failed (exit ${code}): ${tail}` }
+  return { ok: r.ok, summary: r.ok ? `\`${command}\` passed (runner, sandboxed)` : r.timedOut ? `\`${command}\` did not finish in time` : `\`${command}\` failed (exit ${r.code}): ${tail}` }
 }
 
-/** Fresh blob-less clone from GitHub, branch off main, deps installed before the model touches it. */
-function prepareClone(repo, dir, branch, workdir) {
+/**
+ * Fresh blob-less clone from GitHub, branch off main, deps installed before the model touches it.
+ * `npm ci` needs the network, so it runs outside the sandbox: with a clean environment (no CC key)
+ * and --ignore-scripts. The packages' install scripts then run under the test Seatbelt profile
+ * (`npm rebuild`: no network, no secrets, writes only in the clone). Returns the base commit and
+ * the .git snapshot the push is checked against.
+ */
+async function prepareClone(repo, dir, branch, workdir, { state, runDir, short }) {
   rmSync(dir, { recursive: true, force: true })
   mkdirSync(path.dirname(dir), { recursive: true })
-  let r = sh('git', ['clone', '-q', '--filter=blob:none', `https://github.com/${repo}.git`, dir], path.dirname(dir), { timeoutMs: 10 * 60_000 })
-  if (!r.ok) throw new Error(`git clone ${repo} failed: ${r.err.slice(0, 200)}`)
-  r = git(dir, 'checkout', '-q', '-b', branch)
-  if (!r.ok) throw new Error(`git checkout failed: ${r.err}`)
+  let r = await gitNet(path.dirname(dir), ['clone', '-q', '--filter=blob:none', `https://github.com/${repo}.git`, dir], 10 * 60_000)
+  if (!r.ok) throw new Error(`git clone ${repo} failed${r.timedOut ? ' (timed out)' : ''}: ${r.err.slice(0, 200)}`)
+  let g = git(dir, 'checkout', '-q', '-b', branch)
+  if (!g.ok) throw new Error(`git checkout failed: ${g.err}`)
   appendFileSync(path.join(dir, '.git/info/exclude'), '\n.ml/\n')
   mkdirSync(path.join(dir, '.ml'), { recursive: true })
   const wd = path.join(dir, workdir)
   if (!existsSync(wd)) throw new Error(`metadata.workdir ${workdir} does not exist in ${repo}`)
+  const warnings = []
   if (existsSync(path.join(wd, 'package-lock.json'))) {
-    r = sh('npm', ['ci', '--no-audit', '--no-fund'], wd, { timeoutMs: 15 * 60_000 })
-    if (!r.ok) throw new Error(`npm ci failed in ${workdir}: ${r.err.slice(-300)}`)
+    const nodeBin = path.dirname(process.execPath)
+    r = await run('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: wd, env: installEnv({ home: HOME, nodeBin }), timeoutMs: 15 * 60_000, logFile: path.join(runDir, `npm-ci-${short}.log`) })
+    if (!r.ok) throw new Error(`npm ci failed in ${workdir}${r.timedOut ? ' (timed out)' : ''}: ${r.err.slice(-300)}`)
+    resetTmp()
+    r = await runSandboxed({ clone: dir, cwd: wd, cmd: ['npm', 'rebuild', '--foreground-scripts'], state, profileFile: path.join(runDir, `rebuild-${short}.sb`), logFile: path.join(runDir, `npm-rebuild-${short}.log`), timeoutMs: 10 * 60_000, env: rebuildEnv(envFor()) })
+    if (!r.ok) warnings.push(`install scripts (npm rebuild, sandboxed) failed${r.timedOut ? ' (timed out)' : ` (exit ${r.code})`}; see npm-rebuild-${short}.log`)
   }
-  return git(dir, 'rev-parse', 'HEAD').out
+  g = git(dir, 'rev-parse', '--verify', 'HEAD^{commit}')
+  if (!g.ok) throw new Error(`git rev-parse failed: ${g.err}`)
+  return { base: g.out, snapshot: snapshotGitDir(dir), warnings }
 }
 
-function diffOf(dir, base) {
-  const files = git(dir, 'diff', '--name-only', base, 'HEAD').out.split('\n').filter(Boolean)
-  const added = git(dir, 'diff', '-U0', base, 'HEAD').out.split('\n').filter((l) => l.startsWith('+') && !l.startsWith('+++'))
-  const commits = Number(git(dir, 'rev-list', '--count', `${base}..HEAD`).out) || 0
+function diffOf(dir, base, sha) {
+  const files = git(dir, 'diff', '--no-ext-diff', '--no-textconv', '--name-only', base, sha).out.split('\n').filter(Boolean)
+  const added = git(dir, 'diff', '--no-ext-diff', '--no-textconv', '-U0', base, sha).out.split('\n').filter((l) => l.startsWith('+') && !l.startsWith('+++'))
+  const commits = Number(git(dir, 'rev-list', '--count', `${base}..${sha}`).out) || 0
   return { files, added, commits }
 }
 
 function gtLockAlive(gtState) {
   const lock = path.join(gtState, 'lock')
   if (!existsSync(lock)) return false
-  const pid = Number(readFileSync(path.join(lock, 'pid'), 'utf8').trim() || 0)
-  if (!pid) return true
-  try { process.kill(pid, 0); return true } catch { return false }
+  let pidText = null; let ageHours = 0
+  try { pidText = readFileSync(path.join(lock, 'pid'), 'utf8') } catch { /* GT may not have written it yet */ }
+  try { ageHours = (Date.now() - statSync(lock).mtimeMs) / 3_600_000 } catch { /* gone since */ }
+  return gtLockHeld({ exists: true, pidText, ageHours, pidAlive: (pid) => { try { process.kill(pid, 0); return true } catch { return false } } })
+}
+
+/**
+ * Nightly sandbox probe, before the first build: probe.mjs run by the model under the build's own
+ * settings (its Bash sandbox) and by the runner under the test Seatbelt profile. Both must pass.
+ */
+async function sandboxProbe({ state, runDir, settingsFile, night, config, withModel }) {
+  const dir = path.join(state, 'work', `${night}-probe`)
+  rmSync(dir, { recursive: true, force: true }); mkdirSync(path.join(dir, '.ml'), { recursive: true })
+  const init = git(dir, 'init', '-q')
+  if (!init.ok) return { ok: false, why: `could not make the probe repo: ${init.err}` }
+  copyFileSync(path.join(HERE, 'probe.mjs'), path.join(dir, '.ml/probe.mjs'))
+  const before = snapshotGitDir(dir)
+  let model = { ok: true, why: 'not run' }
+  if (withModel) {
+    const logFile = path.join(runDir, 'probe.log')
+    await runClaude({ cwd: dir, prompt: readFileSync(path.join(HERE, 'prompts/probe.md'), 'utf8'), model: config.probeModel, maxTurns: 6, tools: 'Bash', settingsFile, logFile, deadline: new Date(Date.now() + 5 * 60_000) })
+    model = probePassed(taggedFromLog(existsSync(logFile) ? readFileSync(logFile, 'utf8') : '', 'PROBE'))
+  }
+  resetTmp()
+  const g = await runSandboxed({ clone: dir, cwd: dir, cmd: [process.execPath, '.ml/probe.mjs'], state, profileFile: path.join(runDir, 'probe.sb'), logFile: path.join(runDir, 'probe-gate.log'), timeoutMs: 2 * 60_000 })
+  const gate = probePassed(taggedFromText(g.out, 'PROBE'))
+  const tamper = gitTamper(before, snapshotGitDir(dir))
+  rmSync(dir, { recursive: true, force: true })
+  const bad = [...(model.ok ? [] : [`model sandbox: ${model.why}`]), ...(gate.ok ? [] : [`test sandbox: ${gate.why}`]), ...tamper.map((t) => `probe repo: ${t}`)]
+  return { ok: bad.length === 0, why: bad.length ? bad.join('; ') : `model sandbox: ${model.why}; test sandbox: ${gate.why}` }
+}
+
+/** Keeps a clone on the mini for a person (no push): moved under state/held, node_modules dropped. */
+function holdOnMini(dir, state, name, workdir) {
+  const dest = path.join(state, 'held', name)
+  mkdirSync(path.dirname(dest), { recursive: true })
+  rmSync(dest, { recursive: true, force: true })
+  for (const nm of new Set([path.join(dir, 'node_modules'), path.join(dir, workdir, 'node_modules')])) rmSync(nm, { recursive: true, force: true })
+  renameSync(dir, dest)
+  return dest
 }
 
 async function main() {
@@ -174,6 +230,15 @@ async function main() {
   mkdirSync(runDir, { recursive: true })
   const runnerSha = git(runner, 'rev-parse', 'HEAD').out || 'unknown'
   log(`night ${night}, runner ${runnerSha.slice(0, 8)}, hard stop ${hardStop.toLocaleString()}${dryRun ? ' (dry run)' : ''}`)
+
+  // Watchdog: nothing may hold the lock past the window. Kills every child group and fails loudly.
+  const watchdogAt = new Date(hardStop.getTime() + config.watchdogMinutes * 60_000)
+  setTimeout(() => {
+    log(`ERROR: watchdog: still running ${config.watchdogMinutes} min after the ${config.hardStop} stop; killing children and exiting`)
+    killAll('SIGKILL')
+    if (!dryRun) { try { writeFileSync(path.join(state, 'summary.txt'), `Mainline lane ${night}: FAILED · watchdog stopped a run still going ${config.watchdogMinutes} min after the ${config.hardStop} stop\n`) } catch { /* best effort */ } }
+    process.exit(1)
+  }, Math.max(60_000, watchdogAt.getTime() - Date.now())).unref()
 
   // 1. GT first (read only): wait for its night build, then skip if GT work is still queued.
   const waitUntil = nextAt(runStart, config.gt.waitUntil)
@@ -230,6 +295,21 @@ async function main() {
 
   if (!dryRun && !existsSync(CLAUDE)) { extra.push(`claude CLI missing at ${CLAUDE}`); picked.length = 0 }
 
+  // Sandbox probe before the first build. A failed probe means nothing is built tonight.
+  let fatal = null
+  if (picked.length || dryRun) {
+    const withModel = picked.length > 0 || has('--probe')
+    const probe = await sandboxProbe({ state, runDir, settingsFile, night, config, withModel })
+    log(`sandbox probe: ${probe.ok ? 'passed' : 'FAILED'} (${probe.why})`)
+    extra.push(`Sandbox probe: ${probe.ok ? 'passed' : '**FAILED**'} (${probe.why}).`)
+    if (!probe.ok) {
+      fatal = `sandbox check failed, nothing was built: ${probe.why}`
+      for (const item of picked) reports.push({ id: item.id, title: item.title, outcome: 'skipped', detail: 'sandbox check failed; stays queued' })
+      picked.length = 0
+      cc.alert(`Mainline lane ${night}: sandbox check failed, nothing built`, `The nightly sandbox probe failed, so the lane refused to build: ${probe.why}. Logs: ${runDir} (probe.log, probe-gate.log).`, config)
+    }
+  }
+
   let stopReason = null
   for (const item of picked) {
     const spec = valid.find((v) => v.item.id === item.id).spec
@@ -241,7 +321,8 @@ async function main() {
     const branch = branchName(item.id, item.title, runStart)
     const dir = path.join(state, 'work', `${night}-${short}`)
     try {
-      const base = prepareClone(spec.repo, dir, branch, spec.workdir)
+      const { base, snapshot, warnings } = await prepareClone(spec.repo, dir, branch, spec.workdir, { state, runDir, short })
+      for (const w of warnings) log(`${short}: WARN: ${w}`)
       const testCommand = resolveTestCommand(spec, existsSync(path.join(dir, spec.workdir, 'package.json')) ? readFileSync(path.join(dir, spec.workdir, 'package.json'), 'utf8') : null)
       if (!testCommand) {
         cc.update(item.id, `Mainline lane did not start this: ${spec.repo}${spec.workdir === '.' ? '' : `/${spec.workdir}`} has no npm test script, so there is no check. Add metadata.test_command, then set it approved again.`, 'triaged', config.actor)
@@ -276,9 +357,28 @@ async function main() {
       const prompt = renderPrompt(readFileSync(path.join(HERE, 'prompts/build.md'), 'utf8'), promptVars(item, spec, { branch, deadline, notes, priorFailure: attempts[item.id]?.reason, strategyMemo: memo, images, testCommand, maxTurns: config.maxTurns }))
       cc.update(item.id, `Mainline lane started on branch ${branch}; stops by ${deadline.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}.`, 'in_progress', config.actor)
       log(`${short}: model run started (${spec.repo}, ${branch})`)
-      const { killed, stats, usage } = await runClaude({ cwd: dir, prompt, model: config.model, effort: config.effort, maxTurns: config.maxTurns, tools: 'Read,Grep,Glob,Edit,Write,Bash', settingsFile, logFile: path.join(runDir, `claude-${short}.log`), deadline })
+      const { killed, stoppedFor, stats, usage } = await runClaude({ cwd: dir, prompt, model: config.model, effort: config.effort, maxTurns: config.maxTurns, tools: 'Read,Grep,Glob,Edit,Write,Bash', settingsFile, logFile: path.join(runDir, `claude-${short}.log`), deadline })
       log(`${short}: model run ended: ${stats ? `${stats.subtype}, ${stats.turns} turns, ${stats.minutes} min` : 'no result line'}${killed ? ' (killed at deadline)' : ''}`)
-      stopReason = shouldStopForUsage(usage, plan)
+      stopReason = stoppedFor ?? shouldStopForUsage(usage, plan)
+      if (stoppedFor) {
+        // Stopped mid-item so it never spends paid overage. Not a failure of the item: it goes back in the queue.
+        log(`${short}: stopped mid-run: ${stoppedFor}`)
+        cc.update(item.id, `Mainline lane stopped this run part way: ${stoppedFor}. Nothing was pushed; it stays queued.`, 'approved', config.actor)
+        reports.push({ id: item.id, title: item.title, outcome: 'skipped', detail: `stopped mid-run: ${stoppedFor}; stays queued`, stats })
+        rmSync(dir, { recursive: true, force: true }); continue
+      }
+
+      // The clone is untrusted now. Before the runner's git touches it, check .git was not changed.
+      const tamper = gitTamper(snapshot, snapshotGitDir(dir))
+      if (tamper.length) {
+        const kept = holdOnMini(dir, state, `${night}-${short}-tampered`, spec.workdir)
+        const why = tamper.join('; ')
+        log(`${short}: ERROR: .git changed during the model run (${why}); held at ${kept}`)
+        cc.update(item.id, `Mainline lane held this on the mini and ran no git on it: ${why} during the model run. The runner's git would have trusted that. Clone kept at ${kept}.`, 'triaged', config.actor)
+        cc.alert(`Mainline lane: .git changed during a build (CC ${short})`, `${why}. Nothing was pushed. Clone kept at ${kept}. Log: ${path.join(runDir, `claude-${short}.log`)}`, config)
+        reports.push({ id: item.id, title: item.title, outcome: 'held', detail: `.git changed during the run (${why}); nothing pushed`, stats })
+        continue
+      }
 
       let result = parseResult(existsSync(path.join(dir, '.ml/result.json')) ? readFileSync(path.join(dir, '.ml/result.json'), 'utf8') : null)
       if (!result) result = { outcome: 'failed', summary: killed ? 'Stopped at the time limit before it reported a result.' : `The run ended without a result file (${stats?.subtype ?? 'no result line'}).` }
@@ -286,31 +386,46 @@ async function main() {
         git(dir, 'add', '-A')
         git(dir, 'commit', '-q', '-m', 'Mainline lane: work left uncommitted when the run ended\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>')
       }
-      const diff = diffOf(dir, base)
+      const head = git(dir, 'rev-parse', '--verify', 'HEAD^{commit}')
+      const sha = head.ok ? head.out : null
+      if (!sha || !git(dir, 'merge-base', '--is-ancestor', base, sha).ok) {
+        throw new Error(`HEAD ${sha ? sha.slice(0, 8) : '(none)'} does not descend from main at ${base.slice(0, 8)}`)
+      }
+      const diff = diffOf(dir, base, sha)
       const check = checkDiff(diff.files, diff.added)
       // Empty is failure: "done" with nothing committed did not happen.
       if (result.outcome === 'done' && diff.commits === 0) result = { ...result, outcome: 'failed', summary: `Reported done but committed nothing. ${result.summary}` }
-      if (check.blockers.length) result = { ...result, outcome: 'failed', summary: `Held on the mini, not pushed: ${check.blockers.join('; ')}. ${result.summary}` }
+      if (check.blockers.length) result = { ...result, outcome: 'failed', summary: `Not pushed: ${check.blockers.join('; ')}. ${result.summary}` }
+      else if (check.holds.length && diff.commits > 0) {
+        const kept = holdOnMini(dir, state, `${night}-${short}`, spec.workdir)
+        const why = check.holds.join('; ')
+        log(`${short}: held on the mini: ${why}`)
+        cc.update(item.id, `Mainline lane held this on the mini, not pushed: the diff ${why}. A workflow the lane wrote would run on GitHub with the repo's secrets before anyone reviewed it, so a person looks first. The work is at ${kept} (commit ${sha.slice(0, 8)} on ${branch}). Review it there, then push the branch by hand; or drop that change from the item and set it approved again. ${result.summary}`.slice(0, 3800), 'triaged', config.actor)
+        reports.push({ id: item.id, title: item.title, outcome: 'held', detail: `${why}; kept at ${kept}`, stats })
+        continue
+      }
       if (result.outcome === 'done') {
         const t = await runTests({ dir, workdir: spec.workdir, command: testCommand, state, runDir, short, deadline: new Date(Math.min(Date.now() + config.testMinutes * 60_000, hardStop.getTime() + 5 * 60_000)) })
         log(`${short}: tests ${t.ok ? 'passed' : 'FAILED'}`)
         const tests = `${result.tests ?? 'not reported'}. Runner: ${t.summary}`
         result = t.ok ? { ...result, tests } : { ...result, outcome: 'failed', tests, summary: `No PR: ${t.summary}. ${result.summary}` }
       }
-      const push = () => {
-        if (diff.commits === 0 || check.blockers.length) return false
-        const r = git(dir, 'push', '-q', 'origin', `HEAD:refs/heads/${branch}`)
-        if (!r.ok) log(`${short}: push failed: ${r.err.slice(0, 300)}`)
+      // Pushes the resolved commit to the URL built from config.json, never to a named remote.
+      const push = async () => {
+        if (diff.commits === 0 || check.blockers.length || check.holds.length) return false
+        const r = await gitNet(dir, pushArgs({ repo: spec.repo, config, sha, branch }), 5 * 60_000)
+        if (!r.ok) log(`${short}: push failed${r.timedOut ? ' (timed out)' : ''}: ${r.err.slice(0, 300)}`)
         return r.ok
       }
 
       if (result.outcome === 'done') {
-        if (!push()) result = { ...result, outcome: 'failed', summary: `Could not push the branch. ${result.summary}` }
+        if (!(await push())) result = { ...result, outcome: 'failed', summary: `Could not push the branch. ${result.summary}` }
         else {
           const bodyFile = path.join(runDir, `pr-${short}.md`)
           writeFileSync(bodyFile, prBody(item, spec, result, stats, { flags: check.flags, strategyMemo: memo, sessionUrl: SESSION_URL }))
-          const pr = sh('gh', ['pr', 'create', '--repo', spec.repo, '--base', 'main', '--head', branch, '--title', `${item.title} (Mainline lane)`.slice(0, 200), '--body-file', bodyFile], dir)
-          if (!pr.ok) result = { ...result, outcome: 'failed', summary: `Branch ${branch} pushed but the PR did not open: ${pr.err.slice(0, 200)}` }
+          // Run from runDir, not the clone: with --repo and --head gh needs no local repo, so it never reads the model's .git.
+          const pr = await run(GH ?? 'gh', ['pr', 'create', '--repo', spec.repo, '--base', 'main', '--head', branch, '--title', `${item.title} (Mainline lane)`.slice(0, 200), '--body-file', bodyFile], { cwd: runDir, env: { HOME, PATH: BASE_PATH, LANG: 'en_US.UTF-8', GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', GIT_TERMINAL_PROMPT: '0' }, timeoutMs: 2 * 60_000 })
+          if (!pr.ok) result = { ...result, outcome: 'failed', summary: `Branch ${branch} pushed but the PR did not open${pr.timedOut ? ' (timed out)' : ''}: ${pr.err.slice(0, 200)}` }
           else {
             const url = pr.out.split('\n').pop()
             attempts = clearAttempts(attempts, item.id); saveAttempts()
@@ -320,12 +435,12 @@ async function main() {
         }
       }
       if (result.outcome === 'blocked') {
-        const pushed = push()
+        const pushed = await push()
         cc.update(item.id, `Mainline lane is blocked: ${result.question ?? result.summary}${pushed ? ` Partial work is on ${branch}.` : ''} Answer in a note and set it approved again; it expires in ${config.blockedExpiryDays} days otherwise.`, 'triaged', config.actor)
         reports.push({ id: item.id, title: item.title, outcome: 'blocked', detail: result.question ?? result.summary, stats })
       }
       if (result.outcome === 'failed') {
-        const pushed = push()
+        const pushed = await push()
         const f = afterFailure(attempts, item.id, night, result.summary.slice(0, 300), config.maxFailures)
         attempts = f.state; saveAttempts()
         const where = pushed ? ` Work so far is on ${branch}.` : ''
@@ -348,7 +463,7 @@ async function main() {
   if (stopReason) extra.push(`Stopped early: ${stopReason}.`)
 
   // 4. Report, one-line summary, history; fail loudly.
-  const verdict = nightVerdict(reports, validCount)
+  const verdict = nightVerdict(reports, validCount, fatal)
   const held = validCount > 0 && picked.length === 0 && !dryRun
   laneState.holdNights = held ? (laneState.holdNights ?? 0) + 1 : 0
   if (held && laneState.holdNights >= config.holdAlertNights) {

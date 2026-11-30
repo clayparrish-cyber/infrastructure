@@ -147,7 +147,7 @@ test('codex: per-call effort, ceiling and call cap', () => {
 test('diff check blocks secrets and flags risky paths', () => {
   const c = checkDiff(['.env.local', 'src/a.ts', '.github/workflows/ci.yml'], ['+const k = "sk_live_abcdefghijklmnop1234"'])
   assert.equal(c.blockers.length, 2)
-  assert.match(c.flags.join(' '), /workflow/)
+  assert.match(c.holds.join(' '), /workflow/)
   assert.deepEqual(checkDiff(['.env.example'], ['+FOO=bar']).blockers, [])
 })
 
