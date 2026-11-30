@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Mainline build lane (infrastructure repo, CC 7a2a9776). Template: install-launchd.sh replaces __HOME__.
+  Nightly 22:40 local (America/Chicago), ten minutes after GT's night build starts and takes its
+  lock. run.mjs then waits until GT is done (until 04:30 at most) and stops by 06:45.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.mainlineapps.mainline-lane</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/zsh</string>
+    <string>-lc</string>
+    <string>exec "__HOME__/Library/Application Support/mainline-lane/run-lane.sh"</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>__HOME__/.local/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin</string>
+    <key>HOME</key>
+    <string>__HOME__</string>
+  </dict>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>22</integer>
+    <key>Minute</key>
+    <integer>40</integer>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/mainline-lane/launchd.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/mainline-lane/launchd.err.log</string>
+</dict>
+</plist>

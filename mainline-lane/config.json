@@ -1,0 +1,60 @@
+{
+  "_comment": "Mainline build lane (CC 7a2a9776). Read by run.mjs on every run; change it with a PR. README.md explains each field.",
+  "assignee": "mainline-build",
+  "actor": "mainline-build",
+  "alertProject": "mainline-apps",
+  "projects": ["mainline-apps", "afoot", "the-immortal-snail", "glossy-sports", "mainline-dashboard", "sidelineiq", "dosie"],
+  "repos": {
+    "mainline-apps": "clayparrish-cyber/mainline-apps",
+    "clayparrish-cyber/mainline-apps": "clayparrish-cyber/mainline-apps",
+    "afoot": "clayparrish-cyber/afoot",
+    "clayparrish-cyber/afoot": "clayparrish-cyber/afoot",
+    "the-immortal-snail": "clayparrish-cyber/the-immortal-snail",
+    "clayparrish-cyber/the-immortal-snail": "clayparrish-cyber/the-immortal-snail",
+    "sidelineiq": "clayparrish-cyber/sidelineiq",
+    "clayparrish-cyber/sidelineiq": "clayparrish-cyber/sidelineiq",
+    "dosie": "clayparrish-cyber/dosie",
+    "clayparrish-cyber/dosie": "clayparrish-cyber/dosie"
+  },
+  "model": "opus",
+  "effort": "high",
+  "maxTurns": 150,
+  "itemMinutes": 90,
+  "testMinutes": 15,
+  "minStartMinutes": 25,
+  "hardStop": "06:45",
+  "maxFailures": 2,
+  "blockedExpiryDays": 14,
+  "holdAlertNights": 3,
+  "gt": {
+    "stateDir": "~/Library/Application Support/gt-ops/night-build",
+    "assignee": "night-build",
+    "startsAt": "22:30",
+    "graceMinutes": 30,
+    "waitUntil": "04:30",
+    "pollSeconds": 120
+  },
+  "pacing": {
+    "fallbackItemsPerNight": 2,
+    "aheadItems": 1,
+    "normalItems": 3,
+    "surgeItems": 8,
+    "paceMargin": 0.10,
+    "surgeHours": 48,
+    "ceiling": 0.80,
+    "finalHours": 24,
+    "ceilingFinal": 0.95
+  },
+  "codex": {
+    "binary": "/Applications/ChatGPT.app/Contents/Resources/codex",
+    "imageEffort": "low",
+    "strategyEffort": "medium",
+    "day30Effort": "high",
+    "ceilingPercent": 80,
+    "ceilingFinalPercent": 95,
+    "finalHours": 24,
+    "maxCallsPerNight": 8,
+    "callMinutes": 15,
+    "maxImageBytes": 8000000
+  }
+}
