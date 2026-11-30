@@ -3,7 +3,15 @@
   "assignee": "mainline-build",
   "actor": "mainline-build",
   "alertProject": "mainline-apps",
-  "projects": ["mainline-apps", "afoot", "the-immortal-snail", "glossy-sports", "mainline-dashboard", "sidelineiq", "dosie"],
+  "projects": [
+    "mainline-apps",
+    "afoot",
+    "the-immortal-snail",
+    "glossy-sports",
+    "mainline-dashboard",
+    "sidelineiq",
+    "dosie"
+  ],
   "repos": {
     "mainline-apps": "clayparrish-cyber/mainline-apps",
     "clayparrish-cyber/mainline-apps": "clayparrish-cyber/mainline-apps",
@@ -14,7 +22,11 @@
     "sidelineiq": "clayparrish-cyber/sidelineiq",
     "clayparrish-cyber/sidelineiq": "clayparrish-cyber/sidelineiq",
     "dosie": "clayparrish-cyber/dosie",
-    "clayparrish-cyber/dosie": "clayparrish-cyber/dosie"
+    "clayparrish-cyber/dosie": "clayparrish-cyber/dosie",
+    "agentshelf": "clayparrish-cyber/agentshelf",
+    "clayparrish-cyber/agentshelf": "clayparrish-cyber/agentshelf",
+    "immortal-snail-web": "clayparrish-cyber/immortal-snail-web",
+    "clayparrish-cyber/immortal-snail-web": "clayparrish-cyber/immortal-snail-web"
   },
   "model": "opus",
   "effort": "high",
@@ -39,9 +51,9 @@
     "aheadItems": 1,
     "normalItems": 3,
     "surgeItems": 8,
-    "paceMargin": 0.10,
+    "paceMargin": 0.1,
     "surgeHours": 48,
-    "ceiling": 0.80,
+    "ceiling": 0.8,
     "finalHours": 24,
     "ceilingFinal": 0.95
   },
