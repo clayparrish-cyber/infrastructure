@@ -10,32 +10,20 @@
  *
  * run.mjs imports the same functions. Review whatever comes back before using it.
  */
-import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { codexArgs, imagePrompt, isImage, parseCodexRateLimits } from './lib.mjs'
+import { run } from './proc.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 export function loadConfig() { return JSON.parse(readFileSync(path.join(HERE, 'config.json'), 'utf8')) }
 
-/** Runs codex with argv (no shell), killed after `minutes`. */
-export function runCodex({ binary, args, cwd, minutes, logFile }) {
-  return new Promise((resolve) => {
-    const child = spawn(binary, args, { cwd, env: { HOME: os.homedir(), PATH: '/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin', LANG: 'en_US.UTF-8' }, stdio: ['ignore', 'pipe', 'pipe'] })
-    let out = ''
-    const add = (b) => { if (out.length < 2_000_000) out += b.toString() }
-    child.stdout.on('data', add); child.stderr.on('data', add)
-    let timedOut = false
-    const timer = setTimeout(() => { timedOut = true; child.kill('SIGTERM'); setTimeout(() => child.kill('SIGKILL'), 10_000).unref() }, minutes * 60_000)
-    child.on('error', (e) => { out += String(e) })
-    child.on('close', (code) => {
-      clearTimeout(timer)
-      if (logFile) writeFileSync(logFile, out)
-      resolve({ ok: code === 0 && !timedOut, code, timedOut, out })
-    })
-  })
+/** Runs codex with argv (no shell); its whole process group is killed after `minutes`. */
+export async function runCodex({ binary, args, cwd, minutes, logFile }) {
+  const r = await run(binary, args, { cwd, env: { HOME: os.homedir(), PATH: '/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin', LANG: 'en_US.UTF-8' }, timeoutMs: minutes * 60_000, logFile })
+  return { ok: r.ok, code: r.code, timedOut: r.timedOut, out: `${r.out}\n${r.err}`.slice(0, 2_000_000) }
 }
 
 /** Newest rollout file under ~/.codex/sessions, read for its last rate_limits line. */

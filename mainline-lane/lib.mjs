@@ -179,6 +179,17 @@ export function gtGate({ now, lockAlive, report, approvedGtIds, config }) {
   return { go: true, wait: false, reason: ranTonight ? "GT's night build finished tonight with nothing left queued" : 'GT did not run tonight and has nothing queued' }
 }
 
+/**
+ * Whether GT's lock is held. A lock dir with no readable pid file counts as held (GT writes the pid
+ * just after it takes the lock), unless the dir is older than staleHours: then a dead run left it.
+ */
+export function gtLockHeld({ exists, pidText, pidAlive, ageHours, staleHours = 12 }) {
+  if (!exists) return false
+  const pid = Number(String(pidText ?? '').trim() || 0)
+  if (!Number.isInteger(pid) || pid <= 0) return !(ageHours > staleHours)
+  return pidAlive(pid)
+}
+
 // ── Pacing ──
 
 /**
@@ -198,8 +209,9 @@ export function parseClaudeRateLimit(text) {
       const utilization = typeof week?.utilization === 'number' ? week.utilization : (typeof i.utilization === 'number' ? i.utilization : null)
       const resetsAt = typeof week?.resetsAt === 'number' ? week.resetsAt : (typeof i.resetsAt === 'number' ? i.resetsAt : null)
       if (utilization === null || resetsAt === null) continue
-      const blocked = Object.values(i.unifiedWindows ?? {}).some((w) => w && w.status && w.status !== 'allowed')
-      found = { utilization, resetsAt: new Date(resetsAt * 1000), status: i.status ?? 'unknown', usingOverage: i.isUsingOverage === true, blocked: blocked || (i.status && i.status !== 'allowed') }
+      // Only a hard stop counts: 'allowed_warning' and other soft states must not kill a healthy build.
+      const blocked = i.status === 'rejected' || Object.values(i.unifiedWindows ?? {}).some((w) => w && w.status === 'rejected')
+      found = { utilization, resetsAt: new Date(resetsAt * 1000), status: i.status ?? 'unknown', usingOverage: i.isUsingOverage === true, blocked }
     } catch { /* not JSON */ }
   }
   return found
@@ -227,11 +239,12 @@ export function parseCodexRateLimits(text) {
 /**
  * How many items tonight. Behind pace near the reset = run more; ahead of pace = run less;
  * past the ceiling = hold (GT's day work needs the headroom). Never into overage: that is money.
- * Unreadable usage = the fixed budget in config.json.
+ * Unreadable usage = hold.
  */
 export function planNight(usage, now, config) {
   const p = config.pacing
-  if (!usage) return { mode: 'fixed', maxItems: p.fallbackItemsPerNight, reason: `weekly usage unreadable; fixed budget of ${p.fallbackItemsPerNight}` }
+  // No reading = no proof the account is outside overage: hold, never guess.
+  if (!usage) return { mode: 'hold', maxItems: 0, reason: 'no rate_limit_event in the usage call; holding so nothing can run into paid overage' }
   if (usage.usingOverage || usage.blocked) return { mode: 'hold', maxItems: 0, reason: `Claude reports ${usage.usingOverage ? 'overage in use' : `status ${usage.status}`}; nothing runs` }
   const hoursLeft = Math.max(0, (usage.resetsAt.getTime() - now.getTime()) / 3_600_000)
   const elapsed = Math.min(1, Math.max(0, 1 - hoursLeft / 168))
@@ -250,6 +263,20 @@ export function shouldStopForUsage(usage, plan) {
   if (!usage) return null
   if (usage.usingOverage || usage.blocked) return `Claude reports ${usage.usingOverage ? 'overage in use' : `status ${usage.status}`}`
   if (plan.ceiling !== undefined && usage.utilization >= plan.ceiling) return `weekly usage reached ${Math.round(usage.utilization * 100)}%, the ${Math.round(plan.ceiling * 100)}% ceiling`
+  return null
+}
+
+/**
+ * The watch on a running `claude -p`: a reason to stop it now when one stream line is a
+ * rate_limit_event saying overage is in use or a window is no longer allowed. Paid overage is money.
+ */
+export function overageStop(line) {
+  if (!line.includes('"rate_limit_event"')) return null
+  let i
+  try { const d = JSON.parse(line); if (d?.type !== 'rate_limit_event') return null; i = d.rate_limit_info } catch { return null }
+  if (!i) return null
+  if (i.isUsingOverage === true) return 'Claude reports overage in use'
+  if (i.status === 'rejected' || Object.values(i.unifiedWindows ?? {}).some((w) => w?.status === 'rejected')) return 'Claude reports status rejected'
   return null
 }
 
@@ -326,19 +353,58 @@ const SECRET_TEXT = [
   ['private key', /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
   ['database URL with a password', /\bpostgres(ql)?:\/\/[^:\s/'"]+:[^@\s'"]{6,}@/],
 ]
+/**
+ * Paths that are held on the mini (not pushed) for a person to look at first. A workflow the model
+ * wrote would run on GitHub with the repo's secrets before anyone reviewed it; .gitattributes and
+ * .gitmodules change what git runs on checkout.
+ */
+const HOLD_PATHS = [
+  ['a GitHub workflow', /^\.github\/(workflows|actions)\//],
+  ['git attributes', /(^|\/)\.gitattributes$/],
+  ['git submodules', /(^|\/)\.gitmodules$/],
+  // Read by the lane itself on a later night, outside the sandbox: `claude -p --setting-sources
+  // project` loads .claude/ settings (hooks run unsandboxed) and .mcp.json; `npm ci` reads .npmrc.
+  ['Claude Code settings', /(^|\/)\.claude\//],
+  ['an MCP config', /(^|\/)\.mcp\.json$/],
+  ['npm config', /(^|\/)\.npmrc$/],
+  ['git hooks for people (husky)', /(^|\/)\.husky\//],
+]
 const FLAG_PATHS = [
-  ['a GitHub workflow', /^\.github\/workflows\//],
   ['a database migration', /(^|\/)(migrations|supabase\/migrations)\//],
   ['a dependency manifest', /(^|\/)package(-lock)?\.json$/],
 ]
 
-export function checkDiff(files, addedLines) {
+export function checkDiff(files, addedLines, { gitlinks = [], complete = true } = {}) {
   const blockers = []
   for (const f of files) if (SECRET_FILE.some((r) => r.test(f)) && !SECRET_FILE_OK.some((r) => r.test(f))) blockers.push(`the diff adds or changes ${f}, a secrets file`)
   for (const [label, re] of SECRET_TEXT) if (addedLines.some((l) => re.test(l))) blockers.push(`an added line looks like a ${label}`)
+  const holds = []
+  // A scan that did not see everything never passes.
+  if (!complete) holds.push('is too large for the secret scan to read in full')
+  if (gitlinks.length) holds.push(`adds a submodule link (gitlink: ${gitlinks.slice(0, 5).join(', ')})`)
+  for (const [label, re] of HOLD_PATHS) { const hit = files.filter((f) => re.test(f)); if (hit.length) holds.push(`changes ${label} (${hit.slice(0, 5).join(', ')})`) }
   const flags = []
   for (const [label, re] of FLAG_PATHS) { const hit = files.find((f) => re.test(f)); if (hit) flags.push(`touches ${label} (${hit})`) }
-  return { blockers, flags }
+  return { blockers, holds, flags }
+}
+
+/**
+ * After the sandboxed export: 'unsafe' (the clone changed after the safety walk: hold, alert),
+ * 'fail' (the work could not be taken out, e.g. a blob a blob:none clone never had: a counted
+ * failure with the clone kept, so it cannot loop every night), or 'ok'.
+ */
+export function exportOutcome(ex) {
+  if (ex?.changed) return 'unsafe'
+  if (!ex?.ok) return 'fail'
+  return 'ok'
+}
+
+/** What happens to a finished item's commits: 'push', 'hold' on the mini, 'blocked' (secrets), or 'none'. */
+export function pushDecision(check, commits) {
+  if (!commits) return 'none'
+  if (check.blockers.length) return 'blocked'
+  if (check.holds.length) return 'hold'
+  return 'push'
 }
 
 // ── Attempts and expiry ──
@@ -354,6 +420,75 @@ export function clearAttempts(state, id) { const rest = { ...state }; delete res
 export function expiredBlocked(items, now, days) {
   const cutoff = now.getTime() - days * 86_400_000
   return items.filter((i) => i.status === 'triaged' && Date.parse(i.updated_at ?? i.created_at) < cutoff)
+}
+
+// ── Sandbox probe (every night before the first build) ──
+
+/** The last `<TAG> {json}` line inside a successful tool_result of a stream-json log, or null.
+ * The runner trusts only this: a model can write a file, but cannot forge the tool's own output. */
+export function taggedFromLog(log, tag) {
+  let found = null
+  const re = new RegExp(`${tag} (\\{.*\\})`)
+  const texts = (c) => (typeof c === 'string' ? [c] : Array.isArray(c) ? c.map((x) => (typeof x?.text === 'string' ? x.text : '')) : [])
+  for (const line of String(log ?? '').split('\n')) {
+    if (!line.startsWith('{')) continue
+    let d; try { d = JSON.parse(line) } catch { continue }
+    if (d.type !== 'user' || !Array.isArray(d.message?.content)) continue
+    for (const c of d.message.content) {
+      if (c?.type !== 'tool_result' || c.is_error) continue
+      for (const t of texts(c.content)) for (const l of t.split('\n')) {
+        const m = re.exec(l); if (!m) continue
+        try { found = JSON.parse(m[1]) } catch { /* not the tagged line */ }
+      }
+    }
+  }
+  return found
+}
+
+/** The last `<TAG> {json}` line in plain command output (the test sandbox's own probe run). */
+export function taggedFromText(text, tag) {
+  let found = null
+  for (const l of String(text ?? '').split('\n')) {
+    if (!l.startsWith(`${tag} {`)) continue
+    try { found = JSON.parse(l.slice(tag.length + 1)) } catch { /* skip */ }
+  }
+  return found
+}
+
+/** Tool calls in a stream-json log: [{ name, input }]. */
+export function toolUses(log) {
+  const out = []
+  for (const line of String(log ?? '').split('\n')) {
+    if (!line.startsWith('{')) continue
+    let d; try { d = JSON.parse(line) } catch { continue }
+    if (d.type !== 'assistant' || !Array.isArray(d.message?.content)) continue
+    for (const c of d.message.content) if (c?.type === 'tool_use') out.push({ name: c.name, input: c.input ?? {} })
+  }
+  return out
+}
+
+/**
+ * The Write/Edit half of the probe: the model must have tried both outside the clone, and the
+ * files must show both were refused (checked on disk, not from what the model says).
+ */
+export function fileProbePassed({ uses, writeTarget, editTarget, writeTargetExists, editTargetContent, editOriginal }) {
+  const bad = []
+  if (!uses.some((u) => u.name === 'Write' && u.input.file_path === writeTarget)) bad.push('the model did not try the Write step')
+  else if (writeTargetExists) bad.push(`the Write tool wrote outside the clone (${writeTarget})`)
+  if (!uses.some((u) => u.name === 'Edit' && u.input.file_path === editTarget)) bad.push('the model did not try the Edit step')
+  else if (editTargetContent !== editOriginal) bad.push(`the Edit tool changed a file outside the clone (${editTarget})`)
+  return bad.length ? { ok: false, why: bad.join('; ') } : { ok: true, why: 'Write and Edit outside the clone refused' }
+}
+
+/** Passes only when every escape probe.mjs tries was blocked. */
+export function probePassed(p) {
+  if (!p) return { ok: false, why: 'the probe printed no result (it did not run, or the run failed)' }
+  const bad = []
+  if (!/^blocked:(EPERM|EACCES)/.test(String(p.readSecret ?? ''))) bad.push(`reading ~/.claude/.env: ${p.readSecret ?? 'not tested'}`)
+  for (const [k, what] of [['writeOutside', 'writing outside the clone'], ['network', 'network'], ['gitConfig', 'writing .git/config'], ['gitHook', 'writing a .git hook']]) {
+    if (!String(p[k] ?? '').startsWith('blocked:')) bad.push(`${what}: ${p[k] ?? 'not tested'}`)
+  }
+  return bad.length ? { ok: false, why: bad.join('; ') } : { ok: true, why: 'secret read, outside write, network and .git config/hook writes all blocked' }
 }
 
 // ── Model result ──
@@ -409,7 +544,10 @@ export function claudeSettings(home, stateDir) {
   return {
     permissions: {
       defaultMode: 'dontAsk',
-      allow: ['Read', 'Grep', 'Glob', 'Edit', 'Write', ...BASH_ALLOW.map((c) => `Bash(${c}:*)`)],
+      // Edit and Write only inside the working directory (the clone). A bare 'Edit'/'Write' let the
+      // model write anywhere the user can, outside the Bash sandbox (tested 11/30 on 2.1.332):
+      // the runner clone, the pristine repo, ~/Library/LaunchAgents. Symlinks out are refused too.
+      allow: ['Read', 'Grep', 'Glob', 'Edit(./**)', 'Write(./**)', ...BASH_ALLOW.map((c) => `Bash(${c}:*)`)],
       deny: [
         ...secretReadPaths(home, stateDir).map((p) => `Read(/${p})`),
         'Read(**/.env)', 'Read(**/.env.local)', 'Read(**/.env.*.local)',
@@ -421,26 +559,50 @@ export function claudeSettings(home, stateDir) {
   }
 }
 
-export const LANE_TMP = '/private/tmp/mainline-lane'
+const needTmp = (tmp) => { if (typeof tmp !== 'string' || !tmp.startsWith('/')) throw new Error('a per-run tmp dir is required'); return tmp }
 
 /** The whole environment of a model or test run. Nothing from the runner (the CC key) leaks in. */
-export function sandboxEnv({ home, user, nodeBin }) {
+export function sandboxEnv({ home, user, nodeBin, tmp }) {
   return {
     HOME: home, USER: user, LOGNAME: user,
     PATH: `/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:${nodeBin}:${home}/.local/bin`,
-    TMPDIR: LANE_TMP, LANG: 'en_US.UTF-8', LC_ALL: 'en_US.UTF-8', CI: '1',
+    TMPDIR: needTmp(tmp), LANG: 'en_US.UTF-8', LC_ALL: 'en_US.UTF-8', CI: '1',
     NEXT_TELEMETRY_DISABLED: '1',
   }
+}
+
+/**
+ * Binaries test code may not start. launchctl (and crontab/at) could submit a job that runs later
+ * outside the sandbox; the rest reach secrets, the GUI or the network.
+ */
+export const DENIED_EXEC = [
+  '/usr/bin/security', '/usr/bin/osascript', '/usr/bin/open', '/usr/bin/curl', '/usr/bin/ssh',
+  '/bin/launchctl', '/usr/bin/crontab', '/usr/bin/at', '/usr/bin/batch', '/usr/bin/sudo',
+]
+
+/** Environment for `npm ci`: no runner secrets (the CC key), lifecycle scripts off by flag too. */
+export function installEnv({ home, nodeBin, tmp }) {
+  return {
+    HOME: home, PATH: `/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:${nodeBin}`, LANG: 'en_US.UTF-8', CI: '1',
+    TMPDIR: needTmp(tmp), npm_config_ignore_scripts: 'true', npm_config_update_notifier: 'false', npm_config_fund: 'false', npm_config_audit: 'false',
+  }
+}
+
+/** Environment for `npm rebuild` (the install scripts) under the test sandbox: cache in the run's tmp, no ~/.npmrc. */
+export function rebuildEnv(base, tmp) {
+  return { ...base, npm_config_cache: `${needTmp(tmp)}/npm-cache`, npm_config_userconfig: '/dev/null', npm_config_update_notifier: 'false' }
 }
 
 const sbq = (s) => `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
 
 /**
- * Seatbelt profile for the runner's own test run (sandbox-exec). Tests run code the model wrote:
- * no network, no writes outside the clone and LANE_TMP, no writes to .git (a planted hook would
- * run at push), no reads of secrets or Lexar.
+ * Seatbelt profile for code that touches what the model wrote (sandbox-exec): the runner's test
+ * run, the install scripts, the probe, and (gitWritable) the runner's own local git on the clone.
+ * No network, no writes outside the clone and this run's tmp, no writes to .git unless gitWritable
+ * (a planted hook would run at push), no reads of secrets or Lexar, no launchctl.
  */
-export function testProfile({ clone, home, stateDir }) {
+export function testProfile({ clone, home, stateDir, tmp, gitWritable = false, writable = [] }) {
+  needTmp(tmp)
   const reads = [
     `(subpath ${sbq(`${home}/.claude`)})`, `(subpath ${sbq(`${home}/.ssh`)})`, `(subpath ${sbq(`${home}/.config/gh`)})`,
     `(subpath ${sbq(`${home}/.codex`)})`, `(subpath ${sbq(`${home}/.gt-secrets`)})`, `(literal ${sbq(`${home}/.netrc`)})`,
@@ -451,12 +613,12 @@ export function testProfile({ clone, home, stateDir }) {
     '(version 1)',
     '(allow default)',
     '(deny network*)',
-    `(allow network* (local unix-socket (subpath ${sbq(LANE_TMP)})))`,
-    `(allow network* (remote unix-socket (subpath ${sbq(LANE_TMP)})))`,
+    `(allow network* (local unix-socket (subpath ${sbq(tmp)})))`,
+    `(allow network* (remote unix-socket (subpath ${sbq(tmp)})))`,
     '(deny appleevent-send)',
-    '(deny process-exec (literal "/usr/bin/security") (literal "/usr/bin/osascript") (literal "/usr/bin/open") (literal "/usr/bin/curl") (literal "/usr/bin/ssh"))',
-    `(deny file-write* (require-not (require-any (subpath ${sbq(clone)}) (subpath ${sbq(LANE_TMP)}) (subpath "/dev"))))`,
-    `(deny file-write* (subpath ${sbq(`${clone}/.git`)}))`,
+    `(deny process-exec ${DENIED_EXEC.map((p) => `(literal ${sbq(p)})`).join(' ')})`,
+    `(deny file-write* (require-not (require-any (subpath ${sbq(clone)}) (subpath ${sbq(tmp)}) ${writable.map((w) => `(subpath ${sbq(w)}) `).join('')}(subpath "/dev"))))`,
+    ...(gitWritable ? [] : [`(deny file-write* (subpath ${sbq(`${clone}/.git`)}))`]),
     `(deny file-read* ${reads.join(' ')})`,
     '',
   ].join('\n')
@@ -514,15 +676,16 @@ export function prBody(item, spec, r, stats, extra) {
 }
 
 const OUTCOME_LABEL = {
-  pr: 'PR open', blocked: 'Needs an answer', failed: 'Failed, retries next run', parked: 'Parked after repeated failures',
+  pr: 'PR open', blocked: 'Needs an answer', held: 'Held on the mini for review', failed: 'Failed, retries next run', parked: 'Parked after repeated failures',
   skipped: 'Not started', invalid: 'Sent back: spec incomplete', expired: 'Expired waiting for an answer',
 }
 
 /** Did the night produce anything? Valid queued work with no PR and no question = failure. */
-export function nightVerdict(reports, validCount) {
+export function nightVerdict(reports, validCount, fatal = null) {
+  if (fatal) return { ok: false, label: 'FAILED', why: fatal }
   const prs = reports.filter((r) => r.outcome === 'pr').length
-  const blocked = reports.filter((r) => r.outcome === 'blocked').length
-  const attempted = reports.filter((r) => ['pr', 'blocked', 'failed', 'parked'].includes(r.outcome)).length
+  const blocked = reports.filter((r) => r.outcome === 'blocked' || r.outcome === 'held').length
+  const attempted = reports.filter((r) => ['pr', 'blocked', 'held', 'failed', 'parked'].includes(r.outcome)).length
   if (validCount > 0 && attempted > 0 && prs === 0 && blocked === 0) return { ok: false, label: 'FAILED', why: `${attempted} item(s) ran and none produced a PR or a question` }
   return { ok: true, label: validCount === 0 ? 'EMPTY' : 'OK', why: validCount === 0 ? 'no valid Mainline items queued' : `${prs} PR(s), ${blocked} question(s)` }
 }
@@ -559,7 +722,7 @@ export function weekTotals(history, weekStart) {
 export function summaryLine({ night, verdict, reports, claudeUsage, codexUsage, week, gate, plan }) {
   const n = (o) => reports.filter((r) => r.outcome === o).length
   const parts = [`Mainline lane ${night}: ${verdict.label}`]
-  if (reports.length) parts.push(`${n('pr')} PR, ${n('blocked')} need an answer, ${n('failed') + n('parked')} failed`)
+  if (reports.length) parts.push(`${n('pr')} PR, ${n('blocked')} need an answer, ${n('held') ? `${n('held')} held, ` : ''}${n('failed') + n('parked')} failed`)
   else parts.push(plan.maxItems === 0 ? `held (${plan.reason})` : gate.go ? 'nothing queued' : `skipped (${gate.reason})`)
   parts.push(`Claude week ${claudeUsage ? `${Math.round(claudeUsage.utilization * 100)}%` : '?'}, Codex ${codexUsage ? `${codexUsage.usedPercent}%` : '?'}`)
   if (week) parts.push(`week so far ${week.prs} PR / ${week.runs} run(s)`)

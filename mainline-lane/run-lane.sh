@@ -13,21 +13,30 @@
 # the internal disk, reset to origin/main every run (reviewed code only).
 set -uo pipefail
 
-STATE="$HOME/Library/Application Support/mainline-lane"
+# MAINLINE_LANE_STATE / MAINLINE_LANE_LOG_DIR exist only for tests; launchd sets neither.
+STATE="${MAINLINE_LANE_STATE:-$HOME/Library/Application Support/mainline-lane}"
 RUNNER="$STATE/runner"
 REPO_URL="https://github.com/clayparrish-cyber/infrastructure.git"
-LOG_DIR="$HOME/Library/Logs/mainline-lane"
+LOG_DIR="${MAINLINE_LANE_LOG_DIR:-$HOME/Library/Logs/mainline-lane}"
 mkdir -p "$LOG_DIR" "$STATE/runs" "$STATE/work"
 LOG="$LOG_DIR/$(date +%Y-%m-%d).log"
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" | tee -a "$LOG" >&2; }
 fail_summary() { echo "Mainline lane $(date +%Y-%m-%d): FAILED before running: $1" > "$STATE/summary.txt"; }
+# with_timeout <seconds> <cmd...>: macOS has no timeout(1); perl's alarm kills the command when it hangs.
+with_timeout() { local s=$1; shift; perl -e 'alarm shift @ARGV; exec @ARGV or exit 127' "$s" "$@"; }
 
 CLAUDE="$HOME/.local/bin/claude"
 
 LOCK="$STATE/lock"
 if ! mkdir "$LOCK" 2>/dev/null; then
   OTHER=$(cat "$LOCK/pid" 2>/dev/null || true)
-  if [[ -n "$OTHER" ]] && kill -0 "$OTHER" 2>/dev/null; then log "another lane run (pid $OTHER) is running; exiting"; exit 0; fi
+  if [[ -n "$OTHER" ]] && kill -0 "$OTHER" 2>/dev/null; then
+    # Loud, not a quiet exit 0: run.mjs has a watchdog, so a holder still alive at the next start is stuck.
+    AGE_H=$(( ( $(date +%s) - $(stat -f %m "$LOCK" 2>/dev/null || date +%s) ) / 3600 ))
+    log "ERROR: another lane run (pid $OTHER) has held the lock for ${AGE_H}h; not starting"
+    fail_summary "another lane run (pid $OTHER) still holds the lock after ${AGE_H}h (stuck run? check $LOG_DIR)"
+    exit 1
+  fi
   log "clearing a stale lock (pid ${OTHER:-unknown})"
   rm -rf "$LOCK"; mkdir "$LOCK" || { log "ERROR: could not take the lock"; exit 1; }
 fi
@@ -41,10 +50,10 @@ command -v node >/dev/null 2>&1 || { log "ERROR: node not found"; fail_summary "
 
 [[ -s "$STATE/runner.env" ]] || { log "ERROR: runner.env missing. Run mainline-lane/install-launchd.sh"; fail_summary "runner.env missing"; exit 1; }
 if [[ ! -d "$RUNNER/.git" ]]; then
-  git clone -q --filter=blob:none "$REPO_URL" "$RUNNER" >> "$LOG" 2>&1 || { log "ERROR: git clone failed"; fail_summary "runner clone failed"; exit 1; }
+  with_timeout 600 git clone -q --filter=blob:none "$REPO_URL" "$RUNNER" >> "$LOG" 2>&1 || { log "ERROR: git clone failed"; fail_summary "runner clone failed"; exit 1; }
 fi
 cd "$RUNNER" || exit 1
-if git fetch -q origin main >> "$LOG" 2>&1; then
+if with_timeout 300 git fetch -q origin main >> "$LOG" 2>&1; then
   git checkout -q --detach --force origin/main >> "$LOG" 2>&1 || { log "ERROR: checkout failed"; fail_summary "runner checkout failed"; exit 1; }
 else
   log "WARN: git fetch failed; running the checked-out $(git rev-parse --short HEAD)"
@@ -55,7 +64,7 @@ log "runner at $(git rev-parse HEAD)"
 CC_KEY=$(grep -m1 '^COMMAND_CENTER_API_KEY=' "$STATE/runner.env" | cut -d= -f2- | sed -e 's/^["'"'"']//' -e 's/["'"'"']$//')
 [[ -n "$CC_KEY" ]] || { log "ERROR: COMMAND_CENTER_API_KEY missing from runner.env"; fail_summary "CC key missing"; exit 1; }
 
-if [[ ! -x "$CLAUDE" ]] || ! "$CLAUDE" auth status 2>/dev/null | grep -q '"loggedIn": *true'; then
+if [[ ! -x "$CLAUDE" ]] || ! with_timeout 60 "$CLAUDE" auth status 2>/dev/null | grep -q '"loggedIn": *true'; then
   log "ERROR: claude CLI missing or signed out for launchd jobs"
   fail_summary "claude is signed out on the mini (sign in once in Terminal: claude, then /login)"
   exit 1
