@@ -569,11 +569,15 @@ export function registerWorkItems(program: Command) {
           if (opts.rock) params.set('rock', opts.rock);
           if (opts.assignedTo) params.set('assigned_to', opts.assignedTo);
           if (opts.type) params.set('type', opts.type);
-          else if (!opts.includeInitiatives) params.set('exclude_type', 'initiative');
-          if (!opts.includeInbox) params.set('exclude_inbox', 'true');
+          else if (!opts.includeInitiatives && !opts.inbox) params.set('exclude_type', 'initiative');
+          // Same inbox handling as the plain list below.
+          if (opts.inbox) params.set('inbox', 'only');
+          else if (!opts.includeInbox) params.set('exclude_inbox', 'true');
           // The API caps a page at 200 and has no offset; ask for all of it
-          // unless --limit was given.
-          const limit = cmd.getOptionValueSource('limit') === 'default' ? SNOOZED_FETCH_LIMIT : Number(opts.limit);
+          // unless a smaller --limit was given.
+          const limit = cmd.getOptionValueSource('limit') === 'default'
+            ? SNOOZED_FETCH_LIMIT
+            : Math.min(Number(opts.limit), SNOOZED_FETCH_LIMIT);
           params.set('limit', String(limit));
           const data = await client.get<ListResponse>(`/api/work-items?${params}`);
           // Filtered again here so an older deploy that ignores check_due
