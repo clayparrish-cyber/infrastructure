@@ -445,6 +445,68 @@ export function filterPrioritiesByAssignee(data: PrioritiesResponse, assignedTo:
   return { rocks, serves_no_rock, count };
 }
 
+// ---------------------------------------------------------------------------
+// Owner, next step, check-by (Clay 2026-12-04). Every work item carries an
+// owner (assigned_to), metadata.next_step (one line, <= 200 chars) and
+// metadata.check_by (YYYY-MM-DD). The Command Center API refuses a gt-ops
+// create without an owner or next step, and defaults check_by to today + 7.
+// ---------------------------------------------------------------------------
+
+export const NEXT_STEP_MAX_LENGTH = 200;
+
+/** Parse --next-step. Throws on blank or over 200 characters. */
+export function parseNextStepFlag(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const value = raw.trim();
+  if (!value) throw new Error('--next-step cannot be blank');
+  if (value.length > NEXT_STEP_MAX_LENGTH) {
+    throw new Error(`--next-step must be ${NEXT_STEP_MAX_LENGTH} characters or fewer (got ${value.length})`);
+  }
+  return value;
+}
+
+/** Parse --check-by. Throws unless it is a real date written YYYY-MM-DD. */
+export function parseCheckByFlag(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const value = raw.trim();
+  if (!isValidSnoozeDate(value)) {
+    throw new Error(`--check-by must be a real date written YYYY-MM-DD (got "${raw}")`);
+  }
+  return value;
+}
+
+/** The item's check-by date, or '-' when it has none that can be read. */
+export function checkByOf(item: Pick<WorkItem, 'metadata'>): string {
+  const value = item.metadata?.check_by;
+  return isValidSnoozeDate(value) ? value : '-';
+}
+
+/** The item's next step, or '' when it has none. */
+export function nextStepOf(item: Pick<WorkItem, 'metadata'>): string {
+  const value = item.metadata?.next_step;
+  return typeof value === 'string' ? value : '';
+}
+
+/**
+ * The day `cc wi list --check-due [date]` lists up to: today in Chicago when
+ * the flag has no value, else the date given. Throws on a bad date.
+ */
+export function resolveCheckDueDate(flag: string | boolean, today: string = chicagoToday()): string {
+  if (flag === true) return today;
+  const value = String(flag).trim();
+  if (!isValidSnoozeDate(value)) {
+    throw new Error(`--check-due takes no value (today) or a date written YYYY-MM-DD (got "${flag}")`);
+  }
+  return value;
+}
+
+/** Items due for a check on or before `asOf`, oldest check_by first. */
+export function filterCheckDue(items: WorkItem[], asOf: string): WorkItem[] {
+  return items
+    .filter((i) => checkByOf(i) !== '-' && checkByOf(i) <= asOf)
+    .sort((a, b) => checkByOf(a).localeCompare(checkByOf(b)) || a.id.localeCompare(b.id));
+}
+
 export function registerWorkItems(program: Command) {
   const wi = program.command('work-items').alias('wi').description('Manage work items');
 
@@ -461,6 +523,7 @@ export function registerWorkItems(program: Command) {
     .option('--expiring', 'List items on the 90-day expiry hold. An agent may re-snooze each ONCE (cc wi snooze); the rest close on their own')
     .option('--inbox', 'List only the items waiting in the weekly agent inbox (agent-filed, not yet promoted)')
     .option('--include-inbox', 'Include items waiting in the agent inbox (hidden by default, like initiatives)')
+    .option('--check-due [date]', 'List items whose check_by is today or earlier (or on/before the date given), oldest first')
     .action(async (opts, cmd: Command) => {
       try {
         const client = createClient(program.opts().url);
@@ -492,6 +555,52 @@ export function registerWorkItems(program: Command) {
               project: i.project || '-',
               title: i.title.slice(0, 60),
             })), ['id', 'closes', 'project', 'title']);
+            if (warning) console.log(`\n${warning}`);
+          }
+          return;
+        }
+
+        if (opts.checkDue !== undefined) {
+          const asOf = resolveCheckDueDate(opts.checkDue, today);
+          const params = new URLSearchParams();
+          params.set('check_due', asOf);
+          if (opts.project) params.set('project', opts.project);
+          if (opts.status) params.set('status', opts.status);
+          if (opts.rock) params.set('rock', opts.rock);
+          if (opts.assignedTo) params.set('assigned_to', opts.assignedTo);
+          if (opts.type) params.set('type', opts.type);
+          else if (!opts.includeInitiatives && !opts.inbox) params.set('exclude_type', 'initiative');
+          // Same inbox handling as the plain list below.
+          if (opts.inbox) params.set('inbox', 'only');
+          else if (!opts.includeInbox) params.set('exclude_inbox', 'true');
+          // The API caps a page at 200 and has no offset; ask for all of it
+          // unless a smaller --limit was given.
+          const limit = cmd.getOptionValueSource('limit') === 'default'
+            ? SNOOZED_FETCH_LIMIT
+            : Math.min(Number(opts.limit), SNOOZED_FETCH_LIMIT);
+          params.set('limit', String(limit));
+          const data = await client.get<ListResponse>(`/api/work-items?${params}`);
+          // Filtered again here so an older deploy that ignores check_due
+          // still yields only items that are due.
+          const items = filterCheckDue(data.items, asOf);
+          const truncated = data.items.length >= limit;
+          const warning = truncated
+            ? `WARNING: the API sent its ${limit}-item maximum, so more items may be due than are listed`
+            : null;
+          respond('cc work-items list --check-due', { items, count: items.length, as_of: asOf, truncated, warning }, [
+            { command: 'cc wi update -i <id> --next-step "..." --check-by YYYY-MM-DD', description: 'Set the next move and the next check' },
+            { command: 'cc wi update -i <id> --status done --notes "..."', description: 'Close it' },
+          ]);
+          if (!isAgent) {
+            console.log(`\n${items.length} item(s) due for a check on or before ${asOf}, oldest first:\n`);
+            table(items.map(i => ({
+              id: i.id.slice(0, 8),
+              check_by: checkByOf(i),
+              owner: i.assigned_to || '-',
+              project: i.project || '-',
+              title: i.title.slice(0, 50),
+              next_step: nextStepOf(i).slice(0, 60) || '-',
+            })), ['id', 'check_by', 'owner', 'project', 'title', 'next_step']);
             if (warning) console.log(`\n${warning}`);
           }
           return;
@@ -580,9 +689,10 @@ export function registerWorkItems(program: Command) {
             priority: i.priority || '-',
             project: i.project || '-',
             rock: i.rock || 'none',
+            check_by: checkByOf(i),
             title: (i.title.slice(0, 60) + (i.inbox_count !== undefined ? ` [${i.inbox_count === 1 ? '1 item' : `${i.inbox_count} items`}]` : '')),
             notes: i.recent_notes?.length ? String(i.recent_notes.length) : '-',
-          })), ['id', 'status', 'priority', 'project', 'rock', 'title', 'notes']);
+          })), ['id', 'status', 'priority', 'project', 'rock', 'check_by', 'title', 'notes']);
 
           const waiting = data.items.reduce((n, i) => n + (i.inbox_count ?? 0), 0);
           if (waiting > 0 && !opts.inbox) {
@@ -622,6 +732,8 @@ export function registerWorkItems(program: Command) {
     .option('--source <source>', 'Source type: human, agent', 'human')
     .option('--assigned-to <who>', 'Assign to')
     .option('--rock <rock>', 'Rock: prepare-gt-2027, raise-capital, 500-doors, national-brand, third-flavor, none (defaults to none)')
+    .option('--next-step <text>', 'The next move, one line (max 200 chars). Required for gt-ops')
+    .option('--check-by <date>', 'When to look at it again, YYYY-MM-DD (defaults to 7 days out)')
     .option('--created-by <who>', 'Created by', 'clay')
     .option(
       '--metadata <json>',
@@ -639,6 +751,16 @@ export function registerWorkItems(program: Command) {
         // JSON — silently dropping a reviewer's evidence payload is worse
         // than a short error.
         let metadata: Record<string, unknown> | undefined;
+        let nextStep: string | undefined;
+        let checkBy: string | undefined;
+        try {
+          nextStep = parseNextStepFlag(opts.nextStep);
+          checkBy = parseCheckByFlag(opts.checkBy);
+        } catch (flagErr) {
+          const msg = flagErr instanceof Error ? flagErr.message : String(flagErr);
+          respondError('cc work-items create', msg, '400', 'Example: --next-step "Email Anna the lanes" --check-by 2026-12-11');
+          return;
+        }
         try {
           metadata = parseMetadataFlag(opts.metadata);
         } catch (parseErr) {
@@ -664,6 +786,8 @@ export function registerWorkItems(program: Command) {
           created_by: opts.createdBy,
         };
         if (metadata) body.metadata = metadata;
+        if (nextStep !== undefined) body.next_step = nextStep;
+        if (checkBy !== undefined) body.check_by = checkBy;
 
         const data = await client.post<CreateResponse>('/api/work-items', body);
 
@@ -760,6 +884,8 @@ export function registerWorkItems(program: Command) {
           console.log(`  project  ${i.project || '-'}`);
           console.log(`  status   ${i.status}   priority ${i.priority || '-'}   type ${i.type || '-'}`);
           console.log(`  created  ${i.created_at}`);
+          console.log(`  owner    ${i.assigned_to || '-'}   check by ${checkByOf(i)}`);
+          console.log(`  next     ${nextStepOf(i) || '-'}`);
           console.log(`\n${i.description || '(no description)'}\n`);
           if (data.notes?.length) {
             console.log(`Notes (${data.notes.length}, newest first):`);
@@ -792,6 +918,8 @@ export function registerWorkItems(program: Command) {
     .option('--priority <priority>', 'New priority: critical, high, medium, low')
     .option('--assigned-to <who>', 'Assign to')
     .option('--rock <rock>', 'Re-tag rock: prepare-gt-2027, raise-capital, 500-doors, national-brand, third-flavor, none')
+    .option('--next-step <text>', 'Set the next move, one line (max 200 chars)')
+    .option('--check-by <date>', 'Set when to look at it again, YYYY-MM-DD')
     .option('--notes <notes>', 'Append a note (visible via `cc wi get` and on list)')
     .option('--actor <actor>', 'Actor name', 'clay')
     .action(async (opts) => {
@@ -808,6 +936,16 @@ export function registerWorkItems(program: Command) {
         if (opts.priority) body.priority = opts.priority;
         if (opts.assignedTo) body.assigned_to = opts.assignedTo;
         if (opts.rock) body.rock = opts.rock;
+        try {
+          const nextStep = parseNextStepFlag(opts.nextStep);
+          const checkBy = parseCheckByFlag(opts.checkBy);
+          if (nextStep !== undefined) body.next_step = nextStep;
+          if (checkBy !== undefined) body.check_by = checkBy;
+        } catch (flagErr) {
+          const msg = flagErr instanceof Error ? flagErr.message : String(flagErr);
+          respondError('cc work-items update', msg, '400', 'Example: --next-step "Chase the PO" --check-by 2026-12-11');
+          return;
+        }
         if (opts.notes) body.notes = opts.notes;
         if (opts.actor) body.actor = opts.actor;
 

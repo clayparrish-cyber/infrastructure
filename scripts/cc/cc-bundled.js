@@ -34,9 +34,9 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
   mod
 ));
 
-// node_modules/commander/lib/error.js
+// ../infrastructure/node_modules/commander/lib/error.js
 var require_error = __commonJS({
-  "node_modules/commander/lib/error.js"(exports2) {
+  "../infrastructure/node_modules/commander/lib/error.js"(exports2) {
     var CommanderError2 = class extends Error {
       static {
         __name(this, "CommanderError");
@@ -75,9 +75,9 @@ var require_error = __commonJS({
   }
 });
 
-// node_modules/commander/lib/argument.js
+// ../infrastructure/node_modules/commander/lib/argument.js
 var require_argument = __commonJS({
-  "node_modules/commander/lib/argument.js"(exports2) {
+  "../infrastructure/node_modules/commander/lib/argument.js"(exports2) {
     var { InvalidArgumentError: InvalidArgumentError2 } = require_error();
     var Argument2 = class {
       static {
@@ -207,9 +207,9 @@ var require_argument = __commonJS({
   }
 });
 
-// node_modules/commander/lib/help.js
+// ../infrastructure/node_modules/commander/lib/help.js
 var require_help = __commonJS({
-  "node_modules/commander/lib/help.js"(exports2) {
+  "../infrastructure/node_modules/commander/lib/help.js"(exports2) {
     var { humanReadableArgName } = require_argument();
     var Help2 = class {
       static {
@@ -814,9 +814,9 @@ ${itemIndentStr}`);
   }
 });
 
-// node_modules/commander/lib/option.js
+// ../infrastructure/node_modules/commander/lib/option.js
 var require_option = __commonJS({
-  "node_modules/commander/lib/option.js"(exports2) {
+  "../infrastructure/node_modules/commander/lib/option.js"(exports2) {
     var { InvalidArgumentError: InvalidArgumentError2 } = require_error();
     var Option2 = class {
       static {
@@ -1135,9 +1135,9 @@ var require_option = __commonJS({
   }
 });
 
-// node_modules/commander/lib/suggestSimilar.js
+// ../infrastructure/node_modules/commander/lib/suggestSimilar.js
 var require_suggestSimilar = __commonJS({
-  "node_modules/commander/lib/suggestSimilar.js"(exports2) {
+  "../infrastructure/node_modules/commander/lib/suggestSimilar.js"(exports2) {
     var maxDistance = 3;
     function editDistance(a, b) {
       if (Math.abs(a.length - b.length) > maxDistance)
@@ -1217,9 +1217,9 @@ var require_suggestSimilar = __commonJS({
   }
 });
 
-// node_modules/commander/lib/command.js
+// ../infrastructure/node_modules/commander/lib/command.js
 var require_command = __commonJS({
-  "node_modules/commander/lib/command.js"(exports2) {
+  "../infrastructure/node_modules/commander/lib/command.js"(exports2) {
     var EventEmitter = require("node:events").EventEmitter;
     var childProcess = require("node:child_process");
     var path = require("node:path");
@@ -3470,9 +3470,9 @@ Expecting one of '${allowedValues.join("', '")}'`);
   }
 });
 
-// node_modules/commander/index.js
+// ../infrastructure/node_modules/commander/index.js
 var require_commander = __commonJS({
-  "node_modules/commander/index.js"(exports2) {
+  "../infrastructure/node_modules/commander/index.js"(exports2) {
     var { Argument: Argument2 } = require_argument();
     var { Command: Command2 } = require_command();
     var { CommanderError: CommanderError2, InvalidArgumentError: InvalidArgumentError2 } = require_error();
@@ -3492,7 +3492,7 @@ var require_commander = __commonJS({
   }
 });
 
-// node_modules/commander/esm.mjs
+// ../infrastructure/node_modules/commander/esm.mjs
 var import_index = __toESM(require_commander(), 1);
 var {
   program,
@@ -3864,9 +3864,52 @@ function filterPrioritiesByAssignee(data, assignedTo) {
   return { rocks, serves_no_rock, count };
 }
 __name(filterPrioritiesByAssignee, "filterPrioritiesByAssignee");
+var NEXT_STEP_MAX_LENGTH = 200;
+function parseNextStepFlag(raw) {
+  if (raw === void 0) return void 0;
+  const value = raw.trim();
+  if (!value) throw new Error("--next-step cannot be blank");
+  if (value.length > NEXT_STEP_MAX_LENGTH) {
+    throw new Error(`--next-step must be ${NEXT_STEP_MAX_LENGTH} characters or fewer (got ${value.length})`);
+  }
+  return value;
+}
+__name(parseNextStepFlag, "parseNextStepFlag");
+function parseCheckByFlag(raw) {
+  if (raw === void 0) return void 0;
+  const value = raw.trim();
+  if (!isValidSnoozeDate(value)) {
+    throw new Error(`--check-by must be a real date written YYYY-MM-DD (got "${raw}")`);
+  }
+  return value;
+}
+__name(parseCheckByFlag, "parseCheckByFlag");
+function checkByOf(item) {
+  const value = item.metadata?.check_by;
+  return isValidSnoozeDate(value) ? value : "-";
+}
+__name(checkByOf, "checkByOf");
+function nextStepOf(item) {
+  const value = item.metadata?.next_step;
+  return typeof value === "string" ? value : "";
+}
+__name(nextStepOf, "nextStepOf");
+function resolveCheckDueDate(flag, today = chicagoToday()) {
+  if (flag === true) return today;
+  const value = String(flag).trim();
+  if (!isValidSnoozeDate(value)) {
+    throw new Error(`--check-due takes no value (today) or a date written YYYY-MM-DD (got "${flag}")`);
+  }
+  return value;
+}
+__name(resolveCheckDueDate, "resolveCheckDueDate");
+function filterCheckDue(items, asOf) {
+  return items.filter((i) => checkByOf(i) !== "-" && checkByOf(i) <= asOf).sort((a, b) => checkByOf(a).localeCompare(checkByOf(b)) || a.id.localeCompare(b.id));
+}
+__name(filterCheckDue, "filterCheckDue");
 function registerWorkItems(program3) {
   const wi = program3.command("work-items").alias("wi").description("Manage work items");
-  wi.command("list").description("List work items").option("-p, --project <project>", "Filter by project").option("-s, --status <status>", "Filter by status (comma-separated)", "discovered,triaged,approved,in_progress,review").option("-l, --limit <n>", "Max results", "50").option("--type <type>", "Filter by type (comma-separated)").option("--rock <rock>", "Filter by rock: prepare-gt-2027, raise-capital, 500-doors, national-brand, third-flavor, none").option("--assigned-to <who>", "Filter by assignee (server-side: /api/work-items already supports this param, verified 2026-09-16)").option("--include-initiatives", "Include initiative/sprint container items (excluded by default)").option("--snoozed", "List snoozed items only (parked until a date), soonest wake first").option("--expiring", "List items on the 90-day expiry hold. An agent may re-snooze each ONCE (cc wi snooze); the rest close on their own").option("--inbox", "List only the items waiting in the weekly agent inbox (agent-filed, not yet promoted)").option("--include-inbox", "Include items waiting in the agent inbox (hidden by default, like initiatives)").action(async (opts, cmd) => {
+  wi.command("list").description("List work items").option("-p, --project <project>", "Filter by project").option("-s, --status <status>", "Filter by status (comma-separated)", "discovered,triaged,approved,in_progress,review").option("-l, --limit <n>", "Max results", "50").option("--type <type>", "Filter by type (comma-separated)").option("--rock <rock>", "Filter by rock: prepare-gt-2027, raise-capital, 500-doors, national-brand, third-flavor, none").option("--assigned-to <who>", "Filter by assignee (server-side: /api/work-items already supports this param, verified 2026-09-16)").option("--include-initiatives", "Include initiative/sprint container items (excluded by default)").option("--snoozed", "List snoozed items only (parked until a date), soonest wake first").option("--expiring", "List items on the 90-day expiry hold. An agent may re-snooze each ONCE (cc wi snooze); the rest close on their own").option("--inbox", "List only the items waiting in the weekly agent inbox (agent-filed, not yet promoted)").option("--include-inbox", "Include items waiting in the agent inbox (hidden by default, like initiatives)").option("--check-due [date]", "List items whose check_by is today or earlier (or on/before the date given), oldest first").action(async (opts, cmd) => {
     try {
       const client = createClient(program3.opts().url);
       const today = chicagoToday();
@@ -3894,6 +3937,45 @@ ${items.length} item(s) on the 90-day expiry hold, closing soonest first:
             project: i.project || "-",
             title: i.title.slice(0, 60)
           })), ["id", "closes", "project", "title"]);
+          if (warning) console.log(`
+${warning}`);
+        }
+        return;
+      }
+      if (opts.checkDue !== void 0) {
+        const asOf = resolveCheckDueDate(opts.checkDue, today);
+        const params2 = new URLSearchParams();
+        params2.set("check_due", asOf);
+        if (opts.project) params2.set("project", opts.project);
+        if (opts.status) params2.set("status", opts.status);
+        if (opts.rock) params2.set("rock", opts.rock);
+        if (opts.assignedTo) params2.set("assigned_to", opts.assignedTo);
+        if (opts.type) params2.set("type", opts.type);
+        else if (!opts.includeInitiatives && !opts.inbox) params2.set("exclude_type", "initiative");
+        if (opts.inbox) params2.set("inbox", "only");
+        else if (!opts.includeInbox) params2.set("exclude_inbox", "true");
+        const limit = cmd.getOptionValueSource("limit") === "default" ? SNOOZED_FETCH_LIMIT : Math.min(Number(opts.limit), SNOOZED_FETCH_LIMIT);
+        params2.set("limit", String(limit));
+        const data2 = await client.get(`/api/work-items?${params2}`);
+        const items = filterCheckDue(data2.items, asOf);
+        const truncated = data2.items.length >= limit;
+        const warning = truncated ? `WARNING: the API sent its ${limit}-item maximum, so more items may be due than are listed` : null;
+        respond("cc work-items list --check-due", { items, count: items.length, as_of: asOf, truncated, warning }, [
+          { command: 'cc wi update -i <id> --next-step "..." --check-by YYYY-MM-DD', description: "Set the next move and the next check" },
+          { command: 'cc wi update -i <id> --status done --notes "..."', description: "Close it" }
+        ]);
+        if (!isAgent) {
+          console.log(`
+${items.length} item(s) due for a check on or before ${asOf}, oldest first:
+`);
+          table(items.map((i) => ({
+            id: i.id.slice(0, 8),
+            check_by: checkByOf(i),
+            owner: i.assigned_to || "-",
+            project: i.project || "-",
+            title: i.title.slice(0, 50),
+            next_step: nextStepOf(i).slice(0, 60) || "-"
+          })), ["id", "check_by", "owner", "project", "title", "next_step"]);
           if (warning) console.log(`
 ${warning}`);
         }
@@ -3972,9 +4054,10 @@ ${data.count} work items:
           priority: i.priority || "-",
           project: i.project || "-",
           rock: i.rock || "none",
+          check_by: checkByOf(i),
           title: i.title.slice(0, 60) + (i.inbox_count !== void 0 ? ` [${i.inbox_count === 1 ? "1 item" : `${i.inbox_count} items`}]` : ""),
           notes: i.recent_notes?.length ? String(i.recent_notes.length) : "-"
-        })), ["id", "status", "priority", "project", "rock", "title", "notes"]);
+        })), ["id", "status", "priority", "project", "rock", "check_by", "title", "notes"]);
         const waiting = data.items.reduce((n, i) => n + (i.inbox_count ?? 0), 0);
         if (waiting > 0 && !opts.inbox) {
           console.log(`
@@ -4004,13 +4087,23 @@ ${data.snooze_summary.line}`);
       throw e;
     }
   });
-  wi.command("create").description("Create a work item").requiredOption("-t, --title <title>", "Title").option("-d, --description <desc>", "Description").option("-p, --project <project>", "Project name").option("--priority <priority>", "Priority: high, medium, low", "medium").option("--type <type>", "Type: task, finding, initiative, research_request", "task").option("--source <source>", "Source type: human, agent", "human").option("--assigned-to <who>", "Assign to").option("--rock <rock>", "Rock: prepare-gt-2027, raise-capital, 500-doors, national-brand, third-flavor, none (defaults to none)").option("--created-by <who>", "Created by", "clay").option(
+  wi.command("create").description("Create a work item").requiredOption("-t, --title <title>", "Title").option("-d, --description <desc>", "Description").option("-p, --project <project>", "Project name").option("--priority <priority>", "Priority: high, medium, low", "medium").option("--type <type>", "Type: task, finding, initiative, research_request", "task").option("--source <source>", "Source type: human, agent", "human").option("--assigned-to <who>", "Assign to").option("--rock <rock>", "Rock: prepare-gt-2027, raise-capital, 500-doors, national-brand, third-flavor, none (defaults to none)").option("--next-step <text>", "The next move, one line (max 200 chars). Required for gt-ops").option("--check-by <date>", "When to look at it again, YYYY-MM-DD (defaults to 7 days out)").option("--created-by <who>", "Created by", "clay").option(
     "--metadata <json>",
     `Structured metadata as JSON object (e.g. '{"severity":"high","files":["a.ts"]}') \u2014 used by nightly reviewers to attach severity, decision_category, files, suggested_fix, and effort without stuffing them into the description.`
   ).action(async (opts) => {
     try {
       const client = createClient(program3.opts().url);
       let metadata;
+      let nextStep;
+      let checkBy;
+      try {
+        nextStep = parseNextStepFlag(opts.nextStep);
+        checkBy = parseCheckByFlag(opts.checkBy);
+      } catch (flagErr) {
+        const msg = flagErr instanceof Error ? flagErr.message : String(flagErr);
+        respondError("cc work-items create", msg, "400", 'Example: --next-step "Email Anna the lanes" --check-by 2026-12-11');
+        return;
+      }
       try {
         metadata = parseMetadataFlag(opts.metadata);
       } catch (parseErr) {
@@ -4035,6 +4128,8 @@ ${data.snooze_summary.line}`);
         created_by: opts.createdBy
       };
       if (metadata) body.metadata = metadata;
+      if (nextStep !== void 0) body.next_step = nextStep;
+      if (checkBy !== void 0) body.check_by = checkBy;
       const data = await client.post("/api/work-items", body);
       respond("cc work-items create", data, [
         ...data.created.length > 0 ? [{ command: `cc wi list --project=${opts.project || "all"}`, description: "List items in project" }] : [],
@@ -4114,6 +4209,8 @@ ${i.title}
         console.log(`  project  ${i.project || "-"}`);
         console.log(`  status   ${i.status}   priority ${i.priority || "-"}   type ${i.type || "-"}`);
         console.log(`  created  ${i.created_at}`);
+        console.log(`  owner    ${i.assigned_to || "-"}   check by ${checkByOf(i)}`);
+        console.log(`  next     ${nextStepOf(i) || "-"}`);
         console.log(`
 ${i.description || "(no description)"}
 `);
@@ -4141,7 +4238,7 @@ ${i.description || "(no description)"}
   wi.command("update").description("Update a work item").requiredOption("-i, --id <id>", "Work item ID").option("-s, --status <status>", "New status").option("-t, --title <title>", "Replace the title").option(
     "-d, --description <desc>",
     "Replace the description. Use this to CORRECT an item whose description is wrong \u2014 a note does not override the description for readers who only list."
-  ).option("--priority <priority>", "New priority: critical, high, medium, low").option("--assigned-to <who>", "Assign to").option("--rock <rock>", "Re-tag rock: prepare-gt-2027, raise-capital, 500-doors, national-brand, third-flavor, none").option("--notes <notes>", "Append a note (visible via `cc wi get` and on list)").option("--actor <actor>", "Actor name", "clay").action(async (opts) => {
+  ).option("--priority <priority>", "New priority: critical, high, medium, low").option("--assigned-to <who>", "Assign to").option("--rock <rock>", "Re-tag rock: prepare-gt-2027, raise-capital, 500-doors, national-brand, third-flavor, none").option("--next-step <text>", "Set the next move, one line (max 200 chars)").option("--check-by <date>", "Set when to look at it again, YYYY-MM-DD").option("--notes <notes>", "Append a note (visible via `cc wi get` and on list)").option("--actor <actor>", "Actor name", "clay").action(async (opts) => {
     try {
       const client = createClient(program3.opts().url);
       const fullId = await resolveId(client, opts.id);
@@ -4152,6 +4249,16 @@ ${i.description || "(no description)"}
       if (opts.priority) body.priority = opts.priority;
       if (opts.assignedTo) body.assigned_to = opts.assignedTo;
       if (opts.rock) body.rock = opts.rock;
+      try {
+        const nextStep = parseNextStepFlag(opts.nextStep);
+        const checkBy = parseCheckByFlag(opts.checkBy);
+        if (nextStep !== void 0) body.next_step = nextStep;
+        if (checkBy !== void 0) body.check_by = checkBy;
+      } catch (flagErr) {
+        const msg = flagErr instanceof Error ? flagErr.message : String(flagErr);
+        respondError("cc work-items update", msg, "400", 'Example: --next-step "Chase the PO" --check-by 2026-12-11');
+        return;
+      }
       if (opts.notes) body.notes = opts.notes;
       if (opts.actor) body.actor = opts.actor;
       const data = await client.patch("/api/work-items", body);
