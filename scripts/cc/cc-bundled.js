@@ -3907,6 +3907,19 @@ function filterCheckDue(items, asOf) {
   return items.filter((i) => checkByOf(i) !== "-" && checkByOf(i) <= asOf).sort((a, b) => checkByOf(a).localeCompare(checkByOf(b)) || a.id.localeCompare(b.id));
 }
 __name(filterCheckDue, "filterCheckDue");
+var DEFAULT_CREATE_ASSIGNEE = "claude";
+var HUMAN_ASSIGNEE = "clay";
+function resolveCreateAssignee(opts) {
+  const explicit = opts.assignedTo?.trim();
+  if (opts.human) {
+    if (explicit && explicit.toLowerCase() !== HUMAN_ASSIGNEE) {
+      throw new Error(`--human assigns ${HUMAN_ASSIGNEE}; it cannot be combined with --assigned-to ${explicit}`);
+    }
+    return HUMAN_ASSIGNEE;
+  }
+  return explicit || DEFAULT_CREATE_ASSIGNEE;
+}
+__name(resolveCreateAssignee, "resolveCreateAssignee");
 function registerWorkItems(program3) {
   const wi = program3.command("work-items").alias("wi").description("Manage work items");
   wi.command("list").description("List work items").option("-p, --project <project>", "Filter by project").option("-s, --status <status>", "Filter by status (comma-separated)", "discovered,triaged,approved,in_progress,review").option("-l, --limit <n>", "Max results", "50").option("--type <type>", "Filter by type (comma-separated)").option("--rock <rock>", "Filter by rock: prepare-gt-2027, raise-capital, 500-doors, national-brand, third-flavor, none").option("--assigned-to <who>", "Filter by assignee (server-side: /api/work-items already supports this param, verified 2026-09-16)").option("--include-initiatives", "Include initiative/sprint container items (excluded by default)").option("--snoozed", "List snoozed items only (parked until a date), soonest wake first").option("--expiring", "List items on the 90-day expiry hold. An agent may re-snooze each ONCE (cc wi snooze); the rest close on their own").option("--inbox", "List only the items waiting in the weekly agent inbox (agent-filed, not yet promoted)").option("--include-inbox", "Include items waiting in the agent inbox (hidden by default, like initiatives)").option("--check-due [date]", "List items whose check_by is today or earlier (or on/before the date given), oldest first").action(async (opts, cmd) => {
@@ -4087,7 +4100,7 @@ ${data.snooze_summary.line}`);
       throw e;
     }
   });
-  wi.command("create").description("Create a work item").requiredOption("-t, --title <title>", "Title").option("-d, --description <desc>", "Description").option("-p, --project <project>", "Project name").option("--priority <priority>", "Priority: high, medium, low", "medium").option("--type <type>", "Type: task, finding, initiative, research_request", "task").option("--source <source>", "Source type: human, agent", "human").option("--assigned-to <who>", "Assign to").option("--rock <rock>", "Rock: prepare-gt-2027, raise-capital, 500-doors, national-brand, third-flavor, none (defaults to none)").option("--next-step <text>", "The next move, one line (max 200 chars). Required for gt-ops").option("--check-by <date>", "When to look at it again, YYYY-MM-DD (defaults to 7 days out)").option("--created-by <who>", "Created by", "clay").option(
+  wi.command("create").description("Create a work item").requiredOption("-t, --title <title>", "Title").option("-d, --description <desc>", "Description").option("-p, --project <project>", "Project name").option("--priority <priority>", "Priority: high, medium, low", "medium").option("--type <type>", "Type: task, finding, initiative, research_request", "task").option("--source <source>", "Source type: human, agent", "human").option("--assigned-to <who>", "Assign to (defaults to claude; see --human)").option("--human", "Human-only item (a decision, signature, booking/payment in Clay's name, people conversation, or human-only click): assigns clay").option("--rock <rock>", "Rock: prepare-gt-2027, raise-capital, 500-doors, national-brand, third-flavor, none (defaults to none)").option("--next-step <text>", "The next move, one line (max 200 chars). Required for gt-ops").option("--check-by <date>", "When to look at it again, YYYY-MM-DD (defaults to 7 days out)").option("--created-by <who>", "Created by", "clay").option(
     "--metadata <json>",
     `Structured metadata as JSON object (e.g. '{"severity":"high","files":["a.ts"]}') \u2014 used by nightly reviewers to attach severity, decision_category, files, suggested_fix, and effort without stuffing them into the description.`
   ).action(async (opts) => {
@@ -4096,12 +4109,20 @@ ${data.snooze_summary.line}`);
       let metadata;
       let nextStep;
       let checkBy;
+      let assignedTo;
       try {
         nextStep = parseNextStepFlag(opts.nextStep);
         checkBy = parseCheckByFlag(opts.checkBy);
       } catch (flagErr) {
         const msg = flagErr instanceof Error ? flagErr.message : String(flagErr);
         respondError("cc work-items create", msg, "400", 'Example: --next-step "Email Anna the lanes" --check-by 2026-12-11');
+        return;
+      }
+      try {
+        assignedTo = resolveCreateAssignee({ assignedTo: opts.assignedTo, human: opts.human });
+      } catch (flagErr) {
+        const msg = flagErr instanceof Error ? flagErr.message : String(flagErr);
+        respondError("cc work-items create", msg, "400", "Use --human alone for a Clay-only item, or --assigned-to <who> alone");
         return;
       }
       try {
@@ -4123,7 +4144,7 @@ ${data.snooze_summary.line}`);
         priority: opts.priority,
         type: opts.type,
         source_type: opts.source,
-        assigned_to: opts.assignedTo,
+        assigned_to: assignedTo,
         rock: opts.rock,
         created_by: opts.createdBy
       };
