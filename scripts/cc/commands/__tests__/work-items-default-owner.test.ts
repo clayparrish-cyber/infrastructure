@@ -8,14 +8,15 @@ import {
   resolveCreateAssignee,
 } from '../work-items.js';
 
-// Default owner (Clay 2026-12-07): `cc wi create` sends assigned_to claude
-// unless the item is human-only (--human assigns clay). An explicit
-// --assigned-to still wins.
+// Default owner (Clay 2026-12-07): with no owner flag `cc wi create` sends
+// no assigned_to and Command Center defaults it to claude (command-center
+// #36), keeping agent discoveries eligible for the weekly agent inbox.
+// --human assigns clay. An explicit --assigned-to still wins.
 
-test('resolveCreateAssignee: no flags defaults to claude', () => {
+test('resolveCreateAssignee: no flags leaves the owner to the server default (claude)', () => {
   assert.equal(DEFAULT_CREATE_ASSIGNEE, 'claude');
-  assert.equal(resolveCreateAssignee({}), 'claude');
-  assert.equal(resolveCreateAssignee({ assignedTo: '  ' }), 'claude');
+  assert.equal(resolveCreateAssignee({}), undefined);
+  assert.equal(resolveCreateAssignee({ assignedTo: '  ' }), undefined);
 });
 
 test('resolveCreateAssignee: --human assigns clay', () => {
@@ -73,11 +74,11 @@ async function runCreate(t: { mock: { method: (...args: any[]) => any } }, args:
 
 const BASE = ['-t', 'Test item', '-p', 'gt-ops', '--next-step', 'Do the thing'];
 
-test('cc wi create with no owner flags sends assigned_to claude', async (t) => {
+test('cc wi create with no owner flags sends no assigned_to (the server defaults it to claude)', async (t) => {
   const { calls } = await runCreate(t, BASE);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].method, 'POST');
-  assert.equal(calls[0].body?.assigned_to, 'claude');
+  assert.equal('assigned_to' in (calls[0].body ?? {}), false);
 });
 
 test('cc wi create --human sends assigned_to clay', async (t) => {

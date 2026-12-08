@@ -512,13 +512,23 @@ export function filterCheckDue(items: WorkItem[], asOf: string): WorkItem[] {
 // human-only: a decision, a signature, a booking or payment in Clay's name, a
 // people conversation, or a click only a human can make. Those pass --human,
 // which assigns clay. An explicit --assigned-to always wins.
+//
+// With no owner flag the CLI sends no assigned_to, and Command Center
+// defaults it to claude (command-center #36). Sending claude explicitly
+// would make the item a handoff from Clay, and a handoff never routes to the
+// weekly agent inbox, so `--source agent` discoveries would skip triage.
 // ---------------------------------------------------------------------------
 
+/** The owner Command Center gives an item created with no assigned_to. */
 export const DEFAULT_CREATE_ASSIGNEE = 'claude';
 export const HUMAN_ASSIGNEE = 'clay';
 
-/** The assigned_to `cc wi create` sends. Throws when --human and --assigned-to disagree. */
-export function resolveCreateAssignee(opts: { assignedTo?: string; human?: boolean }): string {
+/**
+ * The assigned_to `cc wi create` sends: clay for --human, the --assigned-to
+ * value, or undefined (the server's claude default). Throws when --human and
+ * --assigned-to disagree.
+ */
+export function resolveCreateAssignee(opts: { assignedTo?: string; human?: boolean }): string | undefined {
   const explicit = opts.assignedTo?.trim();
   if (opts.human) {
     if (explicit && explicit.toLowerCase() !== HUMAN_ASSIGNEE) {
@@ -526,7 +536,7 @@ export function resolveCreateAssignee(opts: { assignedTo?: string; human?: boole
     }
     return HUMAN_ASSIGNEE;
   }
-  return explicit || DEFAULT_CREATE_ASSIGNEE;
+  return explicit || undefined;
 }
 
 export function registerWorkItems(program: Command) {
@@ -752,7 +762,7 @@ export function registerWorkItems(program: Command) {
     .option('--priority <priority>', 'Priority: high, medium, low', 'medium')
     .option('--type <type>', 'Type: task, finding, initiative, research_request', 'task')
     .option('--source <source>', 'Source type: human, agent', 'human')
-    .option('--assigned-to <who>', 'Assign to (defaults to claude; see --human)')
+    .option('--assigned-to <who>', 'Assign to (default: Command Center assigns claude; see --human)')
     .option('--human', 'Human-only item (a decision, signature, booking/payment in Clay\'s name, people conversation, or human-only click): assigns clay')
     .option('--rock <rock>', 'Rock: prepare-gt-2027, raise-capital, 500-doors, national-brand, third-flavor, none (defaults to none)')
     .option('--next-step <text>', 'The next move, one line (max 200 chars). Required for gt-ops')
@@ -776,7 +786,7 @@ export function registerWorkItems(program: Command) {
         let metadata: Record<string, unknown> | undefined;
         let nextStep: string | undefined;
         let checkBy: string | undefined;
-        let assignedTo: string;
+        let assignedTo: string | undefined;
         try {
           nextStep = parseNextStepFlag(opts.nextStep);
           checkBy = parseCheckByFlag(opts.checkBy);

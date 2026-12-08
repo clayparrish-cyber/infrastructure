@@ -3907,7 +3907,6 @@ function filterCheckDue(items, asOf) {
   return items.filter((i) => checkByOf(i) !== "-" && checkByOf(i) <= asOf).sort((a, b) => checkByOf(a).localeCompare(checkByOf(b)) || a.id.localeCompare(b.id));
 }
 __name(filterCheckDue, "filterCheckDue");
-var DEFAULT_CREATE_ASSIGNEE = "claude";
 var HUMAN_ASSIGNEE = "clay";
 function resolveCreateAssignee(opts) {
   const explicit = opts.assignedTo?.trim();
@@ -3917,7 +3916,7 @@ function resolveCreateAssignee(opts) {
     }
     return HUMAN_ASSIGNEE;
   }
-  return explicit || DEFAULT_CREATE_ASSIGNEE;
+  return explicit || void 0;
 }
 __name(resolveCreateAssignee, "resolveCreateAssignee");
 function registerWorkItems(program3) {
@@ -4100,7 +4099,7 @@ ${data.snooze_summary.line}`);
       throw e;
     }
   });
-  wi.command("create").description("Create a work item").requiredOption("-t, --title <title>", "Title").option("-d, --description <desc>", "Description").option("-p, --project <project>", "Project name").option("--priority <priority>", "Priority: high, medium, low", "medium").option("--type <type>", "Type: task, finding, initiative, research_request", "task").option("--source <source>", "Source type: human, agent", "human").option("--assigned-to <who>", "Assign to (defaults to claude; see --human)").option("--human", "Human-only item (a decision, signature, booking/payment in Clay's name, people conversation, or human-only click): assigns clay").option("--rock <rock>", "Rock: prepare-gt-2027, raise-capital, 500-doors, national-brand, third-flavor, none (defaults to none)").option("--next-step <text>", "The next move, one line (max 200 chars). Required for gt-ops").option("--check-by <date>", "When to look at it again, YYYY-MM-DD (defaults to 7 days out)").option("--created-by <who>", "Created by", "clay").option(
+  wi.command("create").description("Create a work item").requiredOption("-t, --title <title>", "Title").option("-d, --description <desc>", "Description").option("-p, --project <project>", "Project name").option("--priority <priority>", "Priority: high, medium, low", "medium").option("--type <type>", "Type: task, finding, initiative, research_request", "task").option("--source <source>", "Source type: human, agent", "human").option("--assigned-to <who>", "Assign to (default: Command Center assigns claude; see --human)").option("--human", "Human-only item (a decision, signature, booking/payment in Clay's name, people conversation, or human-only click): assigns clay").option("--rock <rock>", "Rock: prepare-gt-2027, raise-capital, 500-doors, national-brand, third-flavor, none (defaults to none)").option("--next-step <text>", "The next move, one line (max 200 chars). Required for gt-ops").option("--check-by <date>", "When to look at it again, YYYY-MM-DD (defaults to 7 days out)").option("--created-by <who>", "Created by", "clay").option(
     "--metadata <json>",
     `Structured metadata as JSON object (e.g. '{"severity":"high","files":["a.ts"]}') \u2014 used by nightly reviewers to attach severity, decision_category, files, suggested_fix, and effort without stuffing them into the description.`
   ).action(async (opts) => {
