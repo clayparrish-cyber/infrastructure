@@ -507,6 +507,38 @@ export function filterCheckDue(items: WorkItem[], asOf: string): WorkItem[] {
     .sort((a, b) => checkByOf(a).localeCompare(checkByOf(b)) || a.id.localeCompare(b.id));
 }
 
+// ---------------------------------------------------------------------------
+// Default owner (Clay 2026-12-07). New items go to claude unless they are
+// human-only: a decision, a signature, a booking or payment in Clay's name, a
+// people conversation, or a click only a human can make. Those pass --human,
+// which assigns clay. An explicit --assigned-to always wins.
+//
+// With no owner flag the CLI sends no assigned_to, and Command Center
+// defaults it to claude (command-center #36). Sending claude explicitly
+// would make the item a handoff from Clay, and a handoff never routes to the
+// weekly agent inbox, so `--source agent` discoveries would skip triage.
+// ---------------------------------------------------------------------------
+
+/** The owner Command Center gives an item created with no assigned_to. */
+export const DEFAULT_CREATE_ASSIGNEE = 'claude';
+export const HUMAN_ASSIGNEE = 'clay';
+
+/**
+ * The assigned_to `cc wi create` sends: clay for --human, the --assigned-to
+ * value, or undefined (the server's claude default). Throws when --human and
+ * --assigned-to disagree.
+ */
+export function resolveCreateAssignee(opts: { assignedTo?: string; human?: boolean }): string | undefined {
+  const explicit = opts.assignedTo?.trim();
+  if (opts.human) {
+    if (explicit && explicit.toLowerCase() !== HUMAN_ASSIGNEE) {
+      throw new Error(`--human assigns ${HUMAN_ASSIGNEE}; it cannot be combined with --assigned-to ${explicit}`);
+    }
+    return HUMAN_ASSIGNEE;
+  }
+  return explicit || undefined;
+}
+
 export function registerWorkItems(program: Command) {
   const wi = program.command('work-items').alias('wi').description('Manage work items');
 
@@ -730,7 +762,8 @@ export function registerWorkItems(program: Command) {
     .option('--priority <priority>', 'Priority: high, medium, low', 'medium')
     .option('--type <type>', 'Type: task, finding, initiative, research_request', 'task')
     .option('--source <source>', 'Source type: human, agent', 'human')
-    .option('--assigned-to <who>', 'Assign to')
+    .option('--assigned-to <who>', 'Assign to (default: Command Center assigns claude; see --human)')
+    .option('--human', 'Human-only item (a decision, signature, booking/payment in Clay\'s name, people conversation, or human-only click): assigns clay')
     .option('--rock <rock>', 'Rock: prepare-gt-2027, raise-capital, 500-doors, national-brand, third-flavor, none (defaults to none)')
     .option('--next-step <text>', 'The next move, one line (max 200 chars). Required for gt-ops')
     .option('--check-by <date>', 'When to look at it again, YYYY-MM-DD (defaults to 7 days out)')
@@ -753,12 +786,20 @@ export function registerWorkItems(program: Command) {
         let metadata: Record<string, unknown> | undefined;
         let nextStep: string | undefined;
         let checkBy: string | undefined;
+        let assignedTo: string | undefined;
         try {
           nextStep = parseNextStepFlag(opts.nextStep);
           checkBy = parseCheckByFlag(opts.checkBy);
         } catch (flagErr) {
           const msg = flagErr instanceof Error ? flagErr.message : String(flagErr);
           respondError('cc work-items create', msg, '400', 'Example: --next-step "Email Anna the lanes" --check-by 2026-12-11');
+          return;
+        }
+        try {
+          assignedTo = resolveCreateAssignee({ assignedTo: opts.assignedTo, human: opts.human });
+        } catch (flagErr) {
+          const msg = flagErr instanceof Error ? flagErr.message : String(flagErr);
+          respondError('cc work-items create', msg, '400', 'Use --human alone for a Clay-only item, or --assigned-to <who> alone');
           return;
         }
         try {
@@ -781,7 +822,7 @@ export function registerWorkItems(program: Command) {
           priority: opts.priority,
           type: opts.type,
           source_type: opts.source,
-          assigned_to: opts.assignedTo,
+          assigned_to: assignedTo,
           rock: opts.rock,
           created_by: opts.createdBy,
         };
