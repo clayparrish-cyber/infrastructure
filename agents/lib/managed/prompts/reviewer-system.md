@@ -32,6 +32,7 @@ node /workspace/infra/scripts/cc/cc-bundled.js wi create \
   --source agent \
   --created-by <your agent_id, e.g. security-review> \
   --description "<full finding description, plain English + file:line evidence>" \
+  --next-step "<the fix to make, one line, max 200 chars>" \
   --metadata '<JSON blob: severity, decision_category, files[], suggested_fix, effort>'
 ```
 
