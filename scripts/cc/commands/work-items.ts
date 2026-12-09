@@ -465,6 +465,39 @@ export function parseNextStepFlag(raw: string | undefined): string | undefined {
   return value;
 }
 
+/**
+ * Projects where Command Center refuses a create with no next step (its
+ * FOLLOW_UP_REQUIRED_PROJECTS). Checked here too so the CLI fails before the
+ * network call with a message that names the flag to add.
+ */
+export const NEXT_STEP_REQUIRED_PROJECTS: readonly string[] = ['gt-ops'];
+
+/**
+ * Throws when a create for a next-step project has no next step, either as
+ * --next-step or as a non-blank next_step inside --metadata. No default: a
+ * made-up next step is the stale item this rule exists to stop.
+ */
+export function requireNextStep(project: string | undefined, nextStep: string | undefined, metadata?: Record<string, unknown>): void {
+  if (!project || !NEXT_STEP_REQUIRED_PROJECTS.includes(project)) return;
+  if (nextStep) return;
+  const fromMetadata = metadata?.next_step;
+  if (typeof fromMetadata === 'string' && fromMetadata.trim()) return;
+  throw new Error(
+    `${project} items need a next step: add --next-step "<the next move, one line, max ${NEXT_STEP_MAX_LENGTH} chars>"`,
+  );
+}
+
+/** The readable message from a Command Center error body ({"error": "..."}), else the body as is. */
+export function apiErrorMessage(body: string): string {
+  try {
+    const parsed = JSON.parse(body) as { error?: unknown };
+    if (typeof parsed?.error === 'string' && parsed.error.trim()) return parsed.error;
+  } catch {
+    // not JSON: fall through
+  }
+  return body;
+}
+
 /** Parse --check-by. Throws unless it is a real date written YYYY-MM-DD. */
 export function parseCheckByFlag(raw: string | undefined): string | undefined {
   if (raw === undefined) return undefined;
@@ -814,6 +847,13 @@ export function registerWorkItems(program: Command) {
           );
           return;
         }
+        try {
+          requireNextStep(opts.project, nextStep, metadata);
+        } catch (flagErr) {
+          const msg = flagErr instanceof Error ? flagErr.message : String(flagErr);
+          respondError('cc work-items create', msg, '400', 'Example: --next-step "Email Anna the lanes" --check-by 2026-12-11');
+          return;
+        }
 
         const body: Record<string, unknown> = {
           title: opts.title,
@@ -854,7 +894,7 @@ export function registerWorkItems(program: Command) {
         }
       } catch (e) {
         if (e instanceof ApiError) {
-          respondError('cc work-items create', e.body, String(e.status),
+          respondError('cc work-items create', apiErrorMessage(e.body), String(e.status),
             e.status === 401 ? 'Check COMMAND_CENTER_API_KEY' : 'Check required fields');
         }
         throw e;
@@ -899,7 +939,7 @@ export function registerWorkItems(program: Command) {
         }
       } catch (e) {
         if (e instanceof ApiError) {
-          respondError('cc work-items bulk-create', e.body, String(e.status), 'Check JSON format');
+          respondError('cc work-items bulk-create', apiErrorMessage(e.body), String(e.status), 'Check JSON format; gt-ops items each need next_step');
         }
         throw e;
       }

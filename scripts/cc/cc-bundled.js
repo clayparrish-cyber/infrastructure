@@ -34,9 +34,9 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
   mod
 ));
 
-// ../infrastructure/node_modules/commander/lib/error.js
+// ../../../node_modules/commander/lib/error.js
 var require_error = __commonJS({
-  "../infrastructure/node_modules/commander/lib/error.js"(exports2) {
+  "../../../node_modules/commander/lib/error.js"(exports2) {
     var CommanderError2 = class extends Error {
       static {
         __name(this, "CommanderError");
@@ -75,9 +75,9 @@ var require_error = __commonJS({
   }
 });
 
-// ../infrastructure/node_modules/commander/lib/argument.js
+// ../../../node_modules/commander/lib/argument.js
 var require_argument = __commonJS({
-  "../infrastructure/node_modules/commander/lib/argument.js"(exports2) {
+  "../../../node_modules/commander/lib/argument.js"(exports2) {
     var { InvalidArgumentError: InvalidArgumentError2 } = require_error();
     var Argument2 = class {
       static {
@@ -207,9 +207,9 @@ var require_argument = __commonJS({
   }
 });
 
-// ../infrastructure/node_modules/commander/lib/help.js
+// ../../../node_modules/commander/lib/help.js
 var require_help = __commonJS({
-  "../infrastructure/node_modules/commander/lib/help.js"(exports2) {
+  "../../../node_modules/commander/lib/help.js"(exports2) {
     var { humanReadableArgName } = require_argument();
     var Help2 = class {
       static {
@@ -814,9 +814,9 @@ ${itemIndentStr}`);
   }
 });
 
-// ../infrastructure/node_modules/commander/lib/option.js
+// ../../../node_modules/commander/lib/option.js
 var require_option = __commonJS({
-  "../infrastructure/node_modules/commander/lib/option.js"(exports2) {
+  "../../../node_modules/commander/lib/option.js"(exports2) {
     var { InvalidArgumentError: InvalidArgumentError2 } = require_error();
     var Option2 = class {
       static {
@@ -1135,9 +1135,9 @@ var require_option = __commonJS({
   }
 });
 
-// ../infrastructure/node_modules/commander/lib/suggestSimilar.js
+// ../../../node_modules/commander/lib/suggestSimilar.js
 var require_suggestSimilar = __commonJS({
-  "../infrastructure/node_modules/commander/lib/suggestSimilar.js"(exports2) {
+  "../../../node_modules/commander/lib/suggestSimilar.js"(exports2) {
     var maxDistance = 3;
     function editDistance(a, b) {
       if (Math.abs(a.length - b.length) > maxDistance)
@@ -1217,9 +1217,9 @@ var require_suggestSimilar = __commonJS({
   }
 });
 
-// ../infrastructure/node_modules/commander/lib/command.js
+// ../../../node_modules/commander/lib/command.js
 var require_command = __commonJS({
-  "../infrastructure/node_modules/commander/lib/command.js"(exports2) {
+  "../../../node_modules/commander/lib/command.js"(exports2) {
     var EventEmitter = require("node:events").EventEmitter;
     var childProcess = require("node:child_process");
     var path = require("node:path");
@@ -3470,9 +3470,9 @@ Expecting one of '${allowedValues.join("', '")}'`);
   }
 });
 
-// ../infrastructure/node_modules/commander/index.js
+// ../../../node_modules/commander/index.js
 var require_commander = __commonJS({
-  "../infrastructure/node_modules/commander/index.js"(exports2) {
+  "../../../node_modules/commander/index.js"(exports2) {
     var { Argument: Argument2 } = require_argument();
     var { Command: Command2 } = require_command();
     var { CommanderError: CommanderError2, InvalidArgumentError: InvalidArgumentError2 } = require_error();
@@ -3492,7 +3492,7 @@ var require_commander = __commonJS({
   }
 });
 
-// ../infrastructure/node_modules/commander/esm.mjs
+// ../../../node_modules/commander/esm.mjs
 var import_index = __toESM(require_commander(), 1);
 var {
   program,
@@ -3875,6 +3875,26 @@ function parseNextStepFlag(raw) {
   return value;
 }
 __name(parseNextStepFlag, "parseNextStepFlag");
+var NEXT_STEP_REQUIRED_PROJECTS = ["gt-ops"];
+function requireNextStep(project, nextStep, metadata) {
+  if (!project || !NEXT_STEP_REQUIRED_PROJECTS.includes(project)) return;
+  if (nextStep) return;
+  const fromMetadata = metadata?.next_step;
+  if (typeof fromMetadata === "string" && fromMetadata.trim()) return;
+  throw new Error(
+    `${project} items need a next step: add --next-step "<the next move, one line, max ${NEXT_STEP_MAX_LENGTH} chars>"`
+  );
+}
+__name(requireNextStep, "requireNextStep");
+function apiErrorMessage(body) {
+  try {
+    const parsed = JSON.parse(body);
+    if (typeof parsed?.error === "string" && parsed.error.trim()) return parsed.error;
+  } catch {
+  }
+  return body;
+}
+__name(apiErrorMessage, "apiErrorMessage");
 function parseCheckByFlag(raw) {
   if (raw === void 0) return void 0;
   const value = raw.trim();
@@ -4136,6 +4156,13 @@ ${data.snooze_summary.line}`);
         );
         return;
       }
+      try {
+        requireNextStep(opts.project, nextStep, metadata);
+      } catch (flagErr) {
+        const msg = flagErr instanceof Error ? flagErr.message : String(flagErr);
+        respondError("cc work-items create", msg, "400", 'Example: --next-step "Email Anna the lanes" --check-by 2026-12-11');
+        return;
+      }
       const body = {
         title: opts.title,
         description: opts.description,
@@ -4170,7 +4197,7 @@ ${data.snooze_summary.line}`);
       if (e instanceof ApiError) {
         respondError(
           "cc work-items create",
-          e.body,
+          apiErrorMessage(e.body),
           String(e.status),
           e.status === 401 ? "Check COMMAND_CENTER_API_KEY" : "Check required fields"
         );
@@ -4207,7 +4234,7 @@ ${data.snooze_summary.line}`);
       }
     } catch (e) {
       if (e instanceof ApiError) {
-        respondError("cc work-items bulk-create", e.body, String(e.status), "Check JSON format");
+        respondError("cc work-items bulk-create", apiErrorMessage(e.body), String(e.status), "Check JSON format; gt-ops items each need next_step");
       }
       throw e;
     }
