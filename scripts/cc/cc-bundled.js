@@ -34,9 +34,9 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
   mod
 ));
 
-// ../../../node_modules/commander/lib/error.js
+// ../infrastructure/node_modules/commander/lib/error.js
 var require_error = __commonJS({
-  "../../../node_modules/commander/lib/error.js"(exports2) {
+  "../infrastructure/node_modules/commander/lib/error.js"(exports2) {
     var CommanderError2 = class extends Error {
       static {
         __name(this, "CommanderError");
@@ -75,9 +75,9 @@ var require_error = __commonJS({
   }
 });
 
-// ../../../node_modules/commander/lib/argument.js
+// ../infrastructure/node_modules/commander/lib/argument.js
 var require_argument = __commonJS({
-  "../../../node_modules/commander/lib/argument.js"(exports2) {
+  "../infrastructure/node_modules/commander/lib/argument.js"(exports2) {
     var { InvalidArgumentError: InvalidArgumentError2 } = require_error();
     var Argument2 = class {
       static {
@@ -207,9 +207,9 @@ var require_argument = __commonJS({
   }
 });
 
-// ../../../node_modules/commander/lib/help.js
+// ../infrastructure/node_modules/commander/lib/help.js
 var require_help = __commonJS({
-  "../../../node_modules/commander/lib/help.js"(exports2) {
+  "../infrastructure/node_modules/commander/lib/help.js"(exports2) {
     var { humanReadableArgName } = require_argument();
     var Help2 = class {
       static {
@@ -814,9 +814,9 @@ ${itemIndentStr}`);
   }
 });
 
-// ../../../node_modules/commander/lib/option.js
+// ../infrastructure/node_modules/commander/lib/option.js
 var require_option = __commonJS({
-  "../../../node_modules/commander/lib/option.js"(exports2) {
+  "../infrastructure/node_modules/commander/lib/option.js"(exports2) {
     var { InvalidArgumentError: InvalidArgumentError2 } = require_error();
     var Option2 = class {
       static {
@@ -1135,9 +1135,9 @@ var require_option = __commonJS({
   }
 });
 
-// ../../../node_modules/commander/lib/suggestSimilar.js
+// ../infrastructure/node_modules/commander/lib/suggestSimilar.js
 var require_suggestSimilar = __commonJS({
-  "../../../node_modules/commander/lib/suggestSimilar.js"(exports2) {
+  "../infrastructure/node_modules/commander/lib/suggestSimilar.js"(exports2) {
     var maxDistance = 3;
     function editDistance(a, b) {
       if (Math.abs(a.length - b.length) > maxDistance)
@@ -1217,9 +1217,9 @@ var require_suggestSimilar = __commonJS({
   }
 });
 
-// ../../../node_modules/commander/lib/command.js
+// ../infrastructure/node_modules/commander/lib/command.js
 var require_command = __commonJS({
-  "../../../node_modules/commander/lib/command.js"(exports2) {
+  "../infrastructure/node_modules/commander/lib/command.js"(exports2) {
     var EventEmitter = require("node:events").EventEmitter;
     var childProcess = require("node:child_process");
     var path = require("node:path");
@@ -3470,9 +3470,9 @@ Expecting one of '${allowedValues.join("', '")}'`);
   }
 });
 
-// ../../../node_modules/commander/index.js
+// ../infrastructure/node_modules/commander/index.js
 var require_commander = __commonJS({
-  "../../../node_modules/commander/index.js"(exports2) {
+  "../infrastructure/node_modules/commander/index.js"(exports2) {
     var { Argument: Argument2 } = require_argument();
     var { Command: Command2 } = require_command();
     var { CommanderError: CommanderError2, InvalidArgumentError: InvalidArgumentError2 } = require_error();
@@ -3492,7 +3492,7 @@ var require_commander = __commonJS({
   }
 });
 
-// ../../../node_modules/commander/esm.mjs
+// ../infrastructure/node_modules/commander/esm.mjs
 var import_index = __toESM(require_commander(), 1);
 var {
   program,
