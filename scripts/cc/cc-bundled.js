@@ -3904,6 +3904,37 @@ function parseCheckByFlag(raw) {
   return value;
 }
 __name(parseCheckByFlag, "parseCheckByFlag");
+function parseParentFlag(raw) {
+  if (raw === void 0) return void 0;
+  const value = raw.trim();
+  if (value === "") throw new Error('--parent needs a work item id, or "none" to remove the parent');
+  if (value.toLowerCase() === "none") return null;
+  return value;
+}
+__name(parseParentFlag, "parseParentFlag");
+var OUTCOMES = ["shipped", "declined", "duplicate", "superseded"];
+function parseOutcomeFlag(raw, status) {
+  if (raw === void 0) return void 0;
+  const value = raw.trim().toLowerCase();
+  if (!OUTCOMES.includes(value)) {
+    throw new Error(`--outcome must be one of ${OUTCOMES.join(", ")} (got "${raw}")`);
+  }
+  if (status !== "done" && status !== "rejected") {
+    throw new Error("--outcome goes with --status done or --status rejected");
+  }
+  return value;
+}
+__name(parseOutcomeFlag, "parseOutcomeFlag");
+function hasWorkerUpdateFields(body) {
+  return Object.keys(body).some((key) => key !== "id" && key !== "actor");
+}
+__name(hasWorkerUpdateFields, "hasWorkerUpdateFields");
+function buildReparentBody(id, parentId, actor) {
+  const body = { id, operation: "reparent", parent_id: parentId };
+  if (actor) body.actor = actor;
+  return body;
+}
+__name(buildReparentBody, "buildReparentBody");
 function checkByOf(item) {
   const value = item.metadata?.check_by;
   return isValidSnoozeDate(value) ? value : "-";
@@ -4285,12 +4316,26 @@ ${i.description || "(no description)"}
   wi.command("update").description("Update a work item").requiredOption("-i, --id <id>", "Work item ID").option("-s, --status <status>", "New status").option("-t, --title <title>", "Replace the title").option(
     "-d, --description <desc>",
     "Replace the description. Use this to CORRECT an item whose description is wrong \u2014 a note does not override the description for readers who only list."
-  ).option("--priority <priority>", "New priority: critical, high, medium, low").option("--assigned-to <who>", "Assign to").option("--rock <rock>", "Re-tag rock: prepare-gt-2027, raise-capital, 500-doors, national-brand, third-flavor, none").option("--next-step <text>", "Set the next move, one line (max 200 chars)").option("--check-by <date>", "Set when to look at it again, YYYY-MM-DD").option("--notes <notes>", "Append a note (visible via `cc wi get` and on list)").option("--actor <actor>", "Actor name", "clay").action(async (opts) => {
+  ).option("--priority <priority>", "New priority: critical, high, medium, low").option("--assigned-to <who>", "Assign to").option("--rock <rock>", "Re-tag rock: prepare-gt-2027, raise-capital, 500-doors, national-brand, third-flavor, none").option("--next-step <text>", "Set the next move, one line (max 200 chars)").option("--check-by <date>", "Set when to look at it again, YYYY-MM-DD").option("--notes <notes>", "Append a note (visible via `cc wi get` and on list)").option(
+    "--parent <id>",
+    'Move the item under this parent (a sprint or project container; full UUID or short prefix), or "none" to take it out. Status and other fields are kept. Runs before any other change here.'
+  ).option("--outcome <outcome>", "With --status done/rejected: shipped, declined, duplicate or superseded (server default: done=shipped, rejected=declined)").option("--actor <actor>", "Actor name", "clay").action(async (opts) => {
     try {
       const client = createClient(program3.opts().url);
       const fullId = await resolveId(client, opts.id);
+      let parentFlag;
+      let outcome;
+      try {
+        parentFlag = parseParentFlag(opts.parent);
+        outcome = parseOutcomeFlag(opts.outcome, opts.status);
+      } catch (flagErr) {
+        const msg = flagErr instanceof Error ? flagErr.message : String(flagErr);
+        respondError("cc work-items update", msg, "400", 'Example: --parent 6245a0ab, or --status rejected --outcome duplicate --notes "Merged into <id>"');
+        return;
+      }
       const body = { id: fullId };
       if (opts.status) body.status = opts.status;
+      if (outcome) body.outcome = outcome;
       if (opts.title) body.title = opts.title;
       if (opts.description !== void 0) body.description = opts.description;
       if (opts.priority) body.priority = opts.priority;
@@ -4306,9 +4351,32 @@ ${i.description || "(no description)"}
         respondError("cc work-items update", msg, "400", 'Example: --next-step "Chase the PO" --check-by 2026-12-11');
         return;
       }
-      if (opts.notes) body.notes = opts.notes;
       if (opts.actor) body.actor = opts.actor;
+      const otherFields = hasWorkerUpdateFields(body);
+      if (opts.notes && (otherFields || parentFlag === void 0)) body.notes = opts.notes;
+      let moved = null;
+      if (parentFlag !== void 0) {
+        const parentId = parentFlag === null ? null : await resolveId(client, parentFlag);
+        const moveBody = buildReparentBody(fullId, parentId, opts.actor);
+        if (opts.notes && !otherFields) moveBody.notes = opts.notes;
+        moved = await client.patch("/api/work-items", moveBody);
+        const confirmed = moved.unchanged === true || moved.to_parent_id === parentId && moved.updated?.includes(fullId);
+        if (!confirmed) {
+          respondError("cc work-items update", "Server did not confirm the move. Check that the Command Center deploy includes reparent, then run `cc wi get`.", "502", "Deploy command-center with operation reparent");
+          return;
+        }
+        if (!otherFields) {
+          respond("cc work-items update", moved, [
+            { command: `cc wi get ${fullId.slice(0, 8)}`, description: "Read the item back" }
+          ]);
+          if (!isAgent) {
+            console.log(moved.unchanged ? `Unchanged: ${fullId.slice(0, 8)} already there` : `Moved: ${fullId.slice(0, 8)} \u2192 ${parentId ? parentId.slice(0, 8) : "(no parent)"}`);
+          }
+          return;
+        }
+      }
       const data = await client.patch("/api/work-items", body);
+      if (moved) data.moved = moved;
       respond("cc work-items update", data, [
         { command: `cc wi list --status=${opts.status || "all"}`, description: "View items with this status" }
       ]);
@@ -4325,6 +4393,36 @@ ${i.description || "(no description)"}
           String(e.status),
           e.status === 404 ? "Check work item ID" : "Check allowed status values"
         );
+      }
+      throw e;
+    }
+  });
+  wi.command("sprint").description(
+    "Show this ISO week's sprint container for a project and team; with --create, make it first if it is missing (same title and brief the auto-router uses). Never returns an older week left open."
+  ).requiredOption("-p, --project <project>", "Project, e.g. gt-ops").requiredOption("--team <team>", "Team slug, e.g. engineering, ops").option("--create", "Create the container when this week has none").action(async (opts) => {
+    const command = "cc work-items sprint";
+    try {
+      const client = createClient(program3.opts().url);
+      const data = opts.create ? await client.post("/api/work-items/sprints/current", { project: opts.project, team: opts.team }) : await client.get(
+        `/api/work-items/sprints/current?project=${encodeURIComponent(opts.project)}&team=${encodeURIComponent(opts.team)}`
+      );
+      respond(command, data, data.item ? [{ command: `cc wi update --id <item> --parent ${data.item.id}`, description: "Move an item into this sprint" }] : [{ command: `cc wi sprint -p ${opts.project} --team ${opts.team} --create`, description: "Create this week's sprint" }]);
+      if (!isAgent) {
+        if (data.item) {
+          console.log(`${data.created ? "Created" : "Current"}: ${data.item.id} ${data.item.title} (${data.item.status})`);
+        } else {
+          console.log(`No ${opts.team} sprint for ${data.sprint_label} in ${opts.project}. Add --create to make one.`);
+        }
+      }
+    } catch (e) {
+      if (e instanceof ApiError) {
+        respondError(
+          command,
+          e.body,
+          String(e.status),
+          e.status === 404 ? "Deploy command-center with /api/work-items/sprints/current" : "Check --project and --team"
+        );
+        return;
       }
       throw e;
     }

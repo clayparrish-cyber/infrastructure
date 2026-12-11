@@ -360,6 +360,13 @@ interface CreateResponse {
   summary: { requested: number; created: number; skipped: number; failed: number };
 }
 
+/** Response shape from GET/POST /api/work-items/sprints/current (2026-12-11). */
+interface SprintResponse {
+  item: { id: string; title: string; status: string; metadata?: Record<string, unknown> } | null;
+  created: boolean;
+  sprint_label: string;
+}
+
 interface UpdateResponse {
   item?: { id: string; status: string; updated_at: string };
   updated?: string[];
@@ -506,6 +513,46 @@ export function parseCheckByFlag(raw: string | undefined): string | undefined {
     throw new Error(`--check-by must be a real date written YYYY-MM-DD (got "${raw}")`);
   }
   return value;
+}
+
+/**
+ * Parse --parent (2026-12-11). undefined = flag not given; null = "none"
+ * (take the item out from under its parent); otherwise the id as typed
+ * (a short prefix is resolved against the server later).
+ */
+export function parseParentFlag(raw: string | undefined): string | null | undefined {
+  if (raw === undefined) return undefined;
+  const value = raw.trim();
+  if (value === '') throw new Error('--parent needs a work item id, or "none" to remove the parent');
+  if (value.toLowerCase() === 'none') return null;
+  return value;
+}
+
+export const OUTCOMES = ['shipped', 'declined', 'duplicate', 'superseded'] as const;
+
+/** Parse --outcome. Only allowed with a done or rejected status, as the server requires. */
+export function parseOutcomeFlag(raw: string | undefined, status: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const value = raw.trim().toLowerCase();
+  if (!(OUTCOMES as readonly string[]).includes(value)) {
+    throw new Error(`--outcome must be one of ${OUTCOMES.join(', ')} (got "${raw}")`);
+  }
+  if (status !== 'done' && status !== 'rejected') {
+    throw new Error('--outcome goes with --status done or --status rejected');
+  }
+  return value;
+}
+
+/** The field keys that make the plain worker update worth sending (everything but id and actor). */
+export function hasWorkerUpdateFields(body: Record<string, unknown>): boolean {
+  return Object.keys(body).some((key) => key !== 'id' && key !== 'actor');
+}
+
+/** Body for PATCH /api/work-items operation "reparent". */
+export function buildReparentBody(id: string, parentId: string | null, actor?: string): Record<string, unknown> {
+  const body: Record<string, unknown> = { id, operation: 'reparent', parent_id: parentId };
+  if (actor) body.actor = actor;
+  return body;
 }
 
 /** The item's check-by date, or '-' when it has none that can be read. */
@@ -1002,16 +1049,34 @@ export function registerWorkItems(program: Command) {
     .option('--next-step <text>', 'Set the next move, one line (max 200 chars)')
     .option('--check-by <date>', 'Set when to look at it again, YYYY-MM-DD')
     .option('--notes <notes>', 'Append a note (visible via `cc wi get` and on list)')
+    .option(
+      '--parent <id>',
+      'Move the item under this parent (a sprint or project container; full UUID or short prefix), ' +
+        'or "none" to take it out. Status and other fields are kept. Runs before any other change here.',
+    )
+    .option('--outcome <outcome>', 'With --status done/rejected: shipped, declined, duplicate or superseded (server default: done=shipped, rejected=declined)')
     .option('--actor <actor>', 'Actor name', 'clay')
     .action(async (opts) => {
       try {
         const client = createClient(program.opts().url);
         const fullId = await resolveId(client, opts.id);
 
+        let parentFlag: string | null | undefined;
+        let outcome: string | undefined;
+        try {
+          parentFlag = parseParentFlag(opts.parent);
+          outcome = parseOutcomeFlag(opts.outcome, opts.status);
+        } catch (flagErr) {
+          const msg = flagErr instanceof Error ? flagErr.message : String(flagErr);
+          respondError('cc work-items update', msg, '400', 'Example: --parent 6245a0ab, or --status rejected --outcome duplicate --notes "Merged into <id>"');
+          return;
+        }
+
         // Use the worker-update schema (id singular) which supports all statuses,
         // rather than bulk-close schema (ids array) which only allows done/rejected/deferred.
         const body: Record<string, unknown> = { id: fullId };
         if (opts.status) body.status = opts.status;
+        if (outcome) body.outcome = outcome;
         if (opts.title) body.title = opts.title;
         if (opts.description !== undefined) body.description = opts.description;
         if (opts.priority) body.priority = opts.priority;
@@ -1027,14 +1092,42 @@ export function registerWorkItems(program: Command) {
           respondError('cc work-items update', msg, '400', 'Example: --next-step "Chase the PO" --check-by 2026-12-11');
           return;
         }
-        if (opts.notes) body.notes = opts.notes;
         if (opts.actor) body.actor = opts.actor;
+        const otherFields = hasWorkerUpdateFields(body);
+        // The note rides with the field change when there is one (a close needs
+        // it as evidence); with a move alone it becomes the move's reason.
+        if (opts.notes && (otherFields || parentFlag === undefined)) body.notes = opts.notes;
+
+        let moved: (UpdateResponse & { unchanged?: boolean; to_parent_id?: string | null }) | null = null;
+        if (parentFlag !== undefined) {
+          const parentId = parentFlag === null ? null : await resolveId(client, parentFlag);
+          const moveBody = buildReparentBody(fullId, parentId, opts.actor);
+          if (opts.notes && !otherFields) moveBody.notes = opts.notes;
+          moved = await client.patch<UpdateResponse & { unchanged?: boolean; to_parent_id?: string | null }>('/api/work-items', moveBody);
+          // Do not report what the server did not confirm (an older deploy
+          // would treat this as a plain update and ignore the parent).
+          const confirmed = moved.unchanged === true || (moved.to_parent_id === parentId && moved.updated?.includes(fullId));
+          if (!confirmed) {
+            respondError('cc work-items update', 'Server did not confirm the move. Check that the Command Center deploy includes reparent, then run `cc wi get`.', '502', 'Deploy command-center with operation reparent');
+            return;
+          }
+          if (!otherFields) {
+            respond('cc work-items update', moved, [
+              { command: `cc wi get ${fullId.slice(0, 8)}`, description: 'Read the item back' },
+            ]);
+            if (!isAgent) {
+              console.log(moved.unchanged ? `Unchanged: ${fullId.slice(0, 8)} already there` : `Moved: ${fullId.slice(0, 8)} → ${parentId ? parentId.slice(0, 8) : '(no parent)'}`);
+            }
+            return;
+          }
+        }
 
         // Deliberately the COLLECTION endpoint, not /api/work-items/<id>.
         // Both accept the same worker-update payload, but the collection route
         // has always existed — pinning to it means the CLI keeps working even
         // if it is running against an older deploy of the dashboard.
         const data = await client.patch<UpdateResponse>('/api/work-items', body);
+        if (moved) (data as Record<string, unknown>).moved = moved;
 
         respond('cc work-items update', data, [
           { command: `cc wi list --status=${opts.status || 'all'}`, description: 'View items with this status' },
@@ -1049,6 +1142,43 @@ export function registerWorkItems(program: Command) {
         if (e instanceof ApiError) {
           respondError('cc work-items update', e.body, String(e.status),
             e.status === 404 ? 'Check work item ID' : 'Check allowed status values');
+        }
+        throw e;
+      }
+    });
+
+  wi.command('sprint')
+    .description(
+      "Show this ISO week's sprint container for a project and team; with --create, make it first if " +
+        'it is missing (same title and brief the auto-router uses). Never returns an older week left open.',
+    )
+    .requiredOption('-p, --project <project>', 'Project, e.g. gt-ops')
+    .requiredOption('--team <team>', 'Team slug, e.g. engineering, ops')
+    .option('--create', 'Create the container when this week has none')
+    .action(async (opts) => {
+      const command = 'cc work-items sprint';
+      try {
+        const client = createClient(program.opts().url);
+        const data = opts.create
+          ? await client.post<SprintResponse>('/api/work-items/sprints/current', { project: opts.project, team: opts.team })
+          : await client.get<SprintResponse>(
+            `/api/work-items/sprints/current?project=${encodeURIComponent(opts.project)}&team=${encodeURIComponent(opts.team)}`,
+          );
+        respond(command, data, data.item
+          ? [{ command: `cc wi update --id <item> --parent ${data.item.id}`, description: 'Move an item into this sprint' }]
+          : [{ command: `cc wi sprint -p ${opts.project} --team ${opts.team} --create`, description: 'Create this week\'s sprint' }]);
+        if (!isAgent) {
+          if (data.item) {
+            console.log(`${data.created ? 'Created' : 'Current'}: ${data.item.id} ${data.item.title} (${data.item.status})`);
+          } else {
+            console.log(`No ${opts.team} sprint for ${data.sprint_label} in ${opts.project}. Add --create to make one.`);
+          }
+        }
+      } catch (e) {
+        if (e instanceof ApiError) {
+          respondError(command, e.body, String(e.status),
+            e.status === 404 ? 'Deploy command-center with /api/work-items/sprints/current' : 'Check --project and --team');
+          return;
         }
         throw e;
       }
